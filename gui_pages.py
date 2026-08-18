@@ -522,11 +522,13 @@ def rag_page():
             msgs = db.list_messages(tid)
             if not msgs:
                 ui.label("（无消息记录）").classes("text-gray-400")
-            with ui.scroll_area().classes("w-full h-40 border rounded p-2"):
+            with ui.scroll_area().classes("w-full h-64 border rounded p-2"):
                 with ui.column().classes("w-full gap-1"):
                     for m in msgs:
                         role_label = {"user": "用户", "assistant": "AI", "system": "系统", "tool": "工具"}.get(m["role"], m["role"])
-                        ui.label(f"[{role_label}] {m['content'][:120]}").classes("text-xs").props("wrap")
+                        content = m["content"] or ""
+                        with ui.expansion(f"[{role_label}] {content[:80]}" + ("..." if len(content) > 80 else "")).classes("w-full"):
+                            ui.label(content).classes("text-xs whitespace-pre-wrap").props("wrap")
 
     def _collect(tid, task_title):
         """从历史会话选择任务，自动收录完整上下文到 RAG。
@@ -560,7 +562,7 @@ def rag_page():
         content = "\n\n=== 任务轮次 ===\n".join(content_parts)
         if log_parts:
             content += "\n\n=== 命令执行证据链 ===\n" + log_parts[0]
-        content = content[:6000]  # 收录限长（超过截断）
+        # 完整收录（不再截断）: 知识库存全量上下文，注入 LLM 的限长在 build_rag_prompt 端控制
 
         # 自动分类：根据内容关键词
         cat = "general"
@@ -571,6 +573,8 @@ def rag_page():
             cat = "tool"
         elif "策略" in joined or "战术" in joined or "下一步" in joined:
             cat = "strategy"
+        # 同一任务重复收录时先清理旧条目（防止内容更新后残留/堆积）
+        store.delete_by_source_task(tid)
         store.add_entry_with_embedding(
             title=f"任务收录: {task_title}",
             content=content,

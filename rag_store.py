@@ -122,6 +122,9 @@ def _get_embedding(texts: list[str]) -> list[list[float]]:
     """调用 OpenAI 兼容 embedding 接口，返回向量列表。"""
     cfg = _embedding_config()
     base_url = cfg["EMBEDDING_BASE_URL"].rstrip("/")
+    # 兼容误填完整接口地址: 剥离重复的 /embeddings 后缀
+    if base_url.endswith("/embeddings"):
+        base_url = base_url[: -len("/embeddings")]
     api_key = cfg["EMBEDDING_API_KEY"]
     model = cfg["EMBEDDING_MODEL"]
     url = f"{base_url}/embeddings"
@@ -252,6 +255,12 @@ class RagStore:
     def delete_entry(self, entry_id: int):
         with _lock, _conn() as conn:
             conn.execute("DELETE FROM rag_entries WHERE id=?", (entry_id,))
+
+    def delete_by_source_task(self, task_id: int) -> int:
+        """删除指定来源任务的旧收录条目（重复收录同一任务时先清理，避免堆积）。"""
+        with _lock, _conn() as conn:
+            cur = conn.execute("DELETE FROM rag_entries WHERE source_task_id=?", (task_id,))
+            return cur.rowcount
 
     def clear(self):
         with _lock, _conn() as conn:
