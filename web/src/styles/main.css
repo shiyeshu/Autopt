@@ -1,0 +1,153 @@
+/* AutoPT 全局样式 */
+
+/* ============ 终端主题变量（默认亮色调） ============ */
+:root {
+  --term-bg: #ffffff;
+  --term-titlebar-bg: #f1f5f9;
+  --term-statusbar-bg: #f1f5f9;
+  --term-border: #e2e8f0;
+  --term-text: #374151;
+  --term-muted: #64748b;
+  --term-faint: #94a3b8;
+
+  /* 角色色（与原 NiceGUI 白底终端一致的深色系） */
+  --term-agent: #059669; /* 绿 */
+  --term-thought: #7c3aed; /* 紫 */
+  --term-tool: #d97706; /* 橙 */
+  --term-result: #0d9488; /* 青 */
+  --term-reply: #1d4ed8; /* 蓝 */
+  --term-error: #dc2626; /* 红 */
+  --term-exec: #111827; /* 命令文字 */
+  --term-exec-bg: #f3f4f6;
+  --term-exec-border: #e5e7eb;
+  --term-plain: #4b5563; /* 灰 */
+
+  --term-prompt-user: #047857;
+  --term-prompt-host: #1d4ed8;
+  --term-prompt-colon: #b45309;
+  --term-cmd: #111827;
+  --term-caret: #111827;
+
+  --term-md-code-bg: #f3f4f6;
+  --term-md-code-color: #b91c1c;
+  --term-md-pre-bg: #f8fafc;
+  --term-md-pre-border: #e5e7eb;
+  --term-md-table-border: #d1d5db;
+  --term-md-link: #2563eb;
+  --term-md-blockquote: #6b7280;
+  --term-md-heading: #111827;
+
+  --term-scrollbar: #cbd5e1;
+  --term-scrollbar-hover: #94a3b8;
+  --term-ok: #059669;
+  --term-err: #dc2626;
+  --term-badge-live: #059669;
+  --term-badge-paused: #b45309;
+  --term-dot-red: #ff5f56;
+  --term-dot-yellow: #ffbd2e;
+  --term-dot-green: #27c93f;
+}
+
+/* ============ 终端主题变量（暗色调） ============ */
+html.dark {
+  --term-bg: #0d1117;
+  --term-titlebar-bg: #161b22;
+  --term-statusbar-bg: #161b22;
+  --term-border: #21262d;
+  --term-text: #e5e7eb;
+  --term-muted: #8b949e;
+  --term-faint: #6e7681;
+
+  --term-agent: #4ade80;
+  --term-thought: #c084fc;
+  --term-tool: #fb923c;
+  --term-result: #2dd4bf;
+  --term-reply: #7dd3fc;
+  --term-error: #f87171;
+  --term-exec: #e5e7eb;
+  --term-exec-bg: rgba(55, 65, 81, 0.35);
+  --term-exec-border: rgba(75, 85, 99, 0.5);
+  --term-plain: #9ca3af;
+
+  --term-prompt-user: #4ade80;
+  --term-prompt-host: #60a5fa;
+  --term-prompt-colon: #fbbf24;
+  --term-cmd: #e5e7eb;
+  --term-caret: #e5e7eb;
+
+  --term-md-code-bg: rgba(110, 118, 129, 0.25);
+  --term-md-code-color: #f472b6;
+  --term-md-pre-bg: #161b22;
+  --term-md-pre-border: #30363d;
+  --term-md-table-border: #30363d;
+  --term-md-link: #60a5fa;
+  --term-md-blockquote: #8b949e;
+  --term-md-heading: #e5e7eb;
+
+  --term-scrollbar: #30363d;
+  --term-scrollbar-hover: #484f58;
+  --term-ok: #3fb950;
+  --term-err: #f85149;
+  --term-badge-live: #4ade80;
+  --term-badge-paused: #fbbf24;
+  --term-dot-red: #ff5f56;
+  --term-dot-yellow: #ffbd2e;
+  --term-dot-green: #27c93f;
+}
+
+/* ============ 基础 ============ */
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 元素过渡 */
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.18s ease;
+}
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+
+/* 通用滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--el-border-color-darker, #c0c4cc);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--el-text-color-placeholder, #909399);
+}
+
+/* 等宽字体工具类 */
+.mono {
+  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace;
+}
+
+/* Element Plus 暗色模式微调 */
+html.dark .el-card {
+  --el-card-bg-color: #1c1f26;
+}
+html.dark body {
+  background: #14161c;
+}

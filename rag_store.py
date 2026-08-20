@@ -443,9 +443,19 @@ class RagStore:
             return [row for _, _, row in scored[:limit]]
 
     def embedding_status(self) -> dict:
-        """返回 embedding 状态（供 GUI 展示）。"""
+        """返回 embedding 状态（供 GUI 展示）。
+
+        state: ok(可用) / failed(已尝试但失败) / untested(已配置但尚未验证)
+        """
+        if self._embedding_ok:
+            state = "ok"
+        elif self._embedding_error:
+            state = "failed"
+        else:
+            state = "untested"
         return {
             "enabled": _embedding_enabled(),
+            "state": state,
             "ok": self._embedding_ok,
             "error": self._embedding_error,
             "config": {

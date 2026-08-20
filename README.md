@@ -80,11 +80,32 @@ pip install -r requirements.txt
 ### Web GUI模式
 
 ```bash
-# 启动Web界面
-python gui_app.py 
+# 启动Web界面（FastAPI 后端 + Vue 3 前端）
+python server.py
 ```
 
 访问 `http://localhost:8080` 使用图形化界面进行操作。
+
+前端为 **Vue 3 + Vite + Element Plus** 单页应用（`web/` 目录），构建产物位于 `web/dist`，由后端自动托管。
+
+**修改前端后重新构建**（需 Node.js ≥ 18）：
+
+```bash
+cd web
+npm install
+npm run build
+# 重启 python server.py 生效
+```
+
+**前端开发模式**（热更新，另开终端）：
+
+```bash
+cd web
+npm run dev
+# 打开 http://localhost:5173 ，/api 请求会自动代理到 8080 后端
+```
+
+> 旧版 NiceGUI 界面（gui_app.py / gui_pages.py）保留在仓库中，可通过 `python gui_app.py` 使用，但默认入口为 `python server.py`。
 
 1、填写目标和Attck Rounds
 

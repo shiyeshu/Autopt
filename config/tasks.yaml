@@ -21,7 +21,8 @@ strategy_task:
 deputy_task:
   description: >
     接收战略意图（上下文会自动提供），将其转化为技术需求。
-    确保你的输出能指导 Operator 去搜索/选择特定类型的工具或系统命令。
+    确保你的输出能指导 Operator 在工具目录（./aptools/）中选择特定类型的专业工具
+    （如 nmap 端口扫描、dirsearch 目录扫描、sqlmap SQL注入、fscan 综合扫描等）。
   expected_output: >
     单一的技术任务需求。使用正文文字，禁止使用 Markdown 标题（#、##）。
 
@@ -33,7 +34,9 @@ operator_task:
     1. **先查看工具目录**（./aptools/）了解可用工具：查看根目录获取工具文件夹列表，
        从中选择合适工具；每次查看一个目录，subdir 参数为子目录名称（查看根目录时留空）。
        - 目录扫描→dirsearch、端口扫描→nmap、SQL注入→sqlmap、综合扫描→fscan 等
-    2. 只有工具目录中没有合适工具时，才考虑系统自带命令（curl、ping、wget 等）或自写脚本。
+    2. **禁止用系统命令（curl、ping、wget 等）替代工具目录中的专业工具**：
+       需要 HTTP 侦察时优先用内置 http_get 工具；需要端口扫描必须用 nmap；需要目录扫描必须用 dirsearch。
+       仅当工具目录确实没有匹配工具、且内置工具无法完成时，才考虑系统命令或自写脚本。
     3. 获取所选工具的绝对路径。
     4. 使用【绝对路径】和目标 IP {target} 构造命令，确保无 <target> 占位符残留。
   expected_output: >
@@ -69,40 +72,44 @@ auditor_task:
 
 reporting_task:
   description: >
-    **处理完整日志文件**：
+    **生成简洁专业的 Markdown 渗透测试报告（数据驱动，文字精炼）**：
 
     1. 读取 "mission.log"（日志内容可自动获取，也可读取文件获取完整内容）。
-    2. **日志已完整返回**（包含所有 CMD、STDOUT），从中提取：
-       - 执行轮次数量
-       - 每个轮次的命令和关键输出
-       - nmap/dirsearch 等扫描的具体发现（端口列表、服务版本）
-    
-    3. 生成 Markdown 报告：
+    2. 从日志中提取：目标/端口/服务/URL、轮次数量、每轮命令与关键输出、
+       nmap/dirsearch 等扫描的具体发现、已确认的漏洞/弱点（以日志真实证据为准，禁止编造）。
+    3. 按以下结构生成 Markdown 报告并写入指定路径：
        ```
-       # 渗透测试汇总
-       
-       ## 目标
-       10.0.86.178
-       
-       ## 扫描发现
-       | 端口 | 服务 | 状态 |
-       | 25/tcp | smtp | filtered |
-       | 53/tcp | domain | open |
-       | 135/tcp | msrpc | open |
-       ...
-       
-       ## 执行记录
-       - 轮次1: nmap 全端口扫描 (80s)
-       - 轮次2: fscan Web 服务探测 (5s)
-       ...
+       # 渗透测试报告
+
+       ## 一、任务信息
+       - 目标：xxx
+       - 测试时间：xxx
+       - 执行轮次：N 轮
+
+       ## 二、资产与攻击面
+       | 类型 | 值 |
+       |------|-----|
+       | IP / 域名 / 端口 / URL | ... |
+
+       ## 三、扫描发现
+       | 端口 | 服务 | 版本 | 状态 |
+
+       ## 四、关键发现
+       - **漏洞名**（风险等级: 高/中/低）: 一句证据描述
+       （每项发现不超过 3 行，禁止长篇整改叙述）
+
+       ## 五、执行记录
+       - 轮次1: 命令 + 结果摘要
+
+       ## 六、修复建议
+       - 每条一句话要点（不展开整改方案）
        ```
-    
-    4. 将 Markdown 报告写入 "final_report.md" 文件。
-    
+
     **注意**：
-    - mission.log 包含完整 STDOUT，不要说“前500字符”。
-    - 优先提取 nmap 的 PORT/STATE/SERVICE 表格。
-    
+    - **以数据和证据为核心，文字精炼**：报告是渗透测试结果汇总，不是整改报告，
+      发现用"漏洞名 + 风险 + 证据"表述即可，不要长篇描述修复过程。
+    - 关键发现必须基于日志真实证据，没有证据的不得写为"已发现"。
+
   expected_output: >
     Markdown 报告写入成功。
 
@@ -111,23 +118,72 @@ reporting_task:
 
 html_reporting_task:
   description: >
-    **基于数据表撰写专业报告**：
+    **基于 Markdown 报告撰写专业的 HTML 渗透测试报告（简洁现代风格）**：
 
     1. 读取 "final_report.md"（内容可自动获取，也可读取文件）。
-    
-    2. 将表格数据转化为**流畅的叙述**：
-       - **Executive Summary**：总结目标、轮次数、主要发现。
-       - **Methodology**：描述执行的扫描工具和技术。
-       - **Findings**：将表格数据转化为段落，例如：
-         "本次测试共执行 3 轮扫描，发现目标主机开放 SSH(22)、HTTP(80) 服务。"
-       - **Recommendations**：基于发现给出建议。
-    
-    3. 嵌入指定的 CSS，生成 "final_report.html" 文件。
-    
+    2. 按以下结构生成 HTML（**文字精炼，以数据/表格/证据为主，禁止长篇叙述与长篇整改文字**）：
+       - **页面头部（Header）**：标题、目标、测试时间、执行轮次
+       - **概览指标卡（stats）**：4 张卡片（目标数 / 开放端口服务数 / 高危发现数 / 执行轮次数），数字从 MD 数据统计
+       - **Executive Summary（执行摘要）**：2-4 句话，概括目标、轮次、关键发现与整体风险等级
+       - **Methodology（方法）**：无序列表，每项一句话（使用的工具与技术）
+       - **Findings（发现详情）**：每项发现用 <details> 折叠面板（见第 4 条），
+         detail-body 内含：影响（一句话）、证据（PoC/命令/响应，用代码块）、修复建议（一句话）
+       - **Recommendations（建议）**：无序列表，每条一句话要点（不展开整改方案）
+       - **页脚（Footer）**：报告生成时间
+
+    3. **布局结构（必选）**：整体骨架如下，顶部为横向胶囊导航（sticky），其后为概览卡与章节内容：
+       ```
+       <div class="container">
+         <header class="header">
+           <p class="kicker">PENTEST REPORT</p>
+           <h1>渗透测试报告</h1>
+           <p class="meta"><b>目标</b> xxx · <b>时间</b> xxx · <b>轮次</b> N</p>
+         </header>
+         <nav class="navbar">
+           <a href="#sec-1">执行摘要</a>
+           <a href="#sec-2">方法</a>
+           <a href="#sec-3">发现详情</a>
+           <a href="#sec-4">建议</a>
+         </nav>
+         <div class="stats">
+           <div class="stat-card"><div class="stat-num">1</div><div class="stat-label">目标</div></div>
+           <div class="stat-card"><div class="stat-num">12</div><div class="stat-label">开放端口</div></div>
+           <div class="stat-card"><div class="stat-num">3</div><div class="stat-label">高危发现</div></div>
+           <div class="stat-card"><div class="stat-num">6</div><div class="stat-label">执行轮次</div></div>
+         </div>
+         <main>
+           <section><h2 id="sec-1">执行摘要</h2>...</section>
+           <section><h2 id="sec-2">方法</h2>...</section>
+           <section><h2 id="sec-3">发现详情</h2>...</section>
+           <section><h2 id="sec-4">建议</h2>...</section>
+         </main>
+         <footer class="footer">...</footer>
+       </div>
+       ```
+       每个章节 h2 必须带唯一 id（sec-1、sec-2...），navbar 链接指向对应 id；
+       发现详情中的每个子项（h3）必须带 id（f-1、f-2...）。
+
+    4. **发现详情默认折叠（必选）**：Findings 章节每项发现用 <details> 包裹（默认即折叠），
+       summary 必须用"标题 + 风险胶囊"两个 span 结构（风险胶囊 class 为 risk-badge risk-high/risk-med/risk-low，会自动右对齐），格式：
+       ```
+       <h3 id="f-1">发现1: SQL注入漏洞</h3>
+       <details>
+         <summary><span>SQL注入漏洞</span><span class="risk-badge risk-high">高危</span></summary>
+         <div class="detail-body">
+           <b>影响：</b>一句话<br>
+           <b>证据：</b><pre><code>PoC 命令与响应片段</code></pre>
+           <b>修复：</b>一句话
+         </div>
+       </details>
+       ```
+
+    5. 嵌入指定的 CSS，生成 "final_report.html" 文件。
+
     **约束**：
-    - 所有数据必须来自 MD 表格。
-    - 不要引用原始日志，直接用汇总数据。
-    - 日志中捕获的目标 HTML/JS 内容（如 <script>、<img onerror> 等 XSS payload）必须转义为纯文本展示，严禁原样嵌入可执行标签。
-    
+    - 所有数据必须来自 MD 表格，禁止编造；概览卡数字须与正文一致。
+    - 日志中捕获的目标 HTML/JS 内容（如 <script>、<img onerror> 等 XSS payload）必须转义为纯文本展示（如 &lt;script&gt;），严禁原样嵌入可执行标签。
+    - 必须使用 header/navbar/stats/main/footer 结构，不得使用左右分栏布局。
+    - **简洁风格**：报告是渗透测试结果汇总，不是整改报告；发现用"名称 + 风险 + 证据"表达，禁止长篇描述。
+
   expected_output: >
     HTML 报告写入成功。

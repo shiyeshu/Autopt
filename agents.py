@@ -15,6 +15,7 @@ from security import (
     mission_control,
     file_write_lock,
 )
+from task_logging import get_scene_hint, get_ui_path, get_core_path, get_task_id
 
 ensure_utf8_console()
 
@@ -116,6 +117,9 @@ def build_context_injections(target: str = "", mission_history: str = "") -> str
 CURRENT_TARGET = ""
 CURRENT_HISTORY = ""
 
+# 当前任务场景提示（由任务引擎在启动时设置，注入 strategist/operator 的 system prompt）
+CURRENT_SCENE_HINT = ""
+
 # 功能优化5: 任务专属工作目录（AI 产生的文件统一存放）
 TASK_WORK_DIR = ""
 
@@ -128,10 +132,12 @@ def set_task_work_dir(path: str):
 
 def get_work_dir_hint() -> str:
     """返回工作目录提示文本（注入 system prompt，指导 AI 文件存放）。"""
-    if not TASK_WORK_DIR:
+    from task_logging import get_work_dir
+    work_dir = get_work_dir() or TASK_WORK_DIR
+    if not work_dir:
         return ""
     return (
-        f"【任务工作目录】本次任务的工作目录为: {TASK_WORK_DIR}\n"
+        f"【任务工作目录】本次任务的工作目录为: {work_dir}\n"
         "所有脚本、扫描结果、临时文件等一律保存到此目录中，便于统一管理。\n"
         "保存文件时使用绝对路径写入该目录。"
     )
@@ -146,7 +152,9 @@ def get_batch_hint() -> str:
         "批量遍历、效率高且结果可靠。\n"
         "只有在工具目录中没有合适的工具、或需要完全自定义的特殊逻辑时，"
         "才考虑编写脚本（Python/Shell）。脚本保存到任务工作目录后运行。\n"
-        "禁止为了展示能力而重复造轮子——能用现成工具绝不自写脚本。"
+        "禁止为了展示能力而重复造轮子——能用现成工具绝不自写脚本。\n"
+        "禁止用 curl、ping、wget 等系统命令替代工具目录中的专业工具："
+        "HTTP 侦察用内置 http_get 工具，端口扫描必须用 nmap，目录扫描必须用 dirsearch。"
     )
 
 
@@ -164,7 +172,7 @@ COT_INSTRUCTION = "If you decide to call a tool, generate the tool call immediat
 
 
 def read_mission_log(max_chars: int = 20000) -> str:
-    log_path = config.LOG_FILE_PATH
+    log_path = get_core_path(config.LOG_FILE_PATH)
     if not os.path.exists(log_path):
         return "[mission.log 不存在]"
 
@@ -184,8 +192,51 @@ def get_role_display_name(role_name: str) -> str:
     return ROLE_NAME_MAP.get(role_name, role_name)
 
 
+# 当轮流式内容收集（思考/回复）：每轮结束后由任务引擎归档到 messages 表（role=trace），
+# 使 RAG 收录与历史会话能拿到 ui_mission.log 独有的思考过程与流式回复，且跨任务持久。
+# 多任务并发下按 task 隔离（见 task_logging._traces_by_task）。
+_trace_lock = threading.Lock()
+
+
+def take_trace_buffer() -> list:
+    """兼容保留：实际数据在 task_logging（per-task），直接调用 task_logging.take_trace。"""
+    from task_logging import take_trace
+    return take_trace(get_task_id())
+
+
+def record_tool_result(tool_name: str, tool_args: dict, output: str):
+    """记录一次工具调用结果（供资产提取，不影响主流程；per-task）。"""
+    try:
+        from task_logging import append_tool_result
+        append_tool_result(tool_name, tool_args, str(output))
+    except Exception:
+        pass
+
+
+def take_tool_results() -> list:
+    """兼容保留：实际数据在 task_logging（per-task）。"""
+    from task_logging import take_tool_results as _take
+    return _take(get_task_id())
+
+
 def write_ui_log(text: str):
-    ui_log_path = config.UI_LOG_FILE_PATH
+    # 收集流式思考/回复（供每轮归档，不影响原有落盘逻辑；per-task 隔离）
+    if text.startswith("[THOUGHT]") or text.startswith("[REPLY]"):
+        try:
+            from task_logging import append_trace
+            append_trace(text)
+        except Exception:
+            pass
+    # 多任务: 线程局部上下文（任务 id / ui 日志路径）
+    from task_logging import get_task_id, get_ui_path
+    task_id = get_task_id()
+    # 方案D: 同步推送到内存管道（前端 WebSocket 实时接收，按任务分流）
+    try:
+        from logbus import logbus
+        logbus.append("ui", text, task_id=task_id)
+    except Exception:
+        pass
+    ui_log_path = get_ui_path(config.UI_LOG_FILE_PATH)
     try:
         with file_write_lock:
             os.makedirs(os.path.dirname(ui_log_path) or ".", exist_ok=True)
@@ -198,7 +249,16 @@ def write_ui_log(text: str):
 
 
 def write_core_log(text: str):
-    log_path = config.LOG_FILE_PATH
+    # 多任务: 线程局部 core 日志路径
+    from task_logging import get_task_id, get_core_path
+    task_id = get_task_id()
+    # 方案D: 同步推送到内存管道（core 源日志也实时可见）
+    try:
+        from logbus import logbus
+        logbus.append("core", text, task_id=task_id)
+    except Exception:
+        pass
+    log_path = get_core_path(config.LOG_FILE_PATH)
     try:
         with file_write_lock:
             os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
@@ -550,6 +610,33 @@ def _invoke_llm(llm_with_tools, messages, role_display):
         return llm_with_tools.invoke(messages), False
 
 
+def _log_tool_evidence(tool_name: str, tool_args: dict, output: str):
+    """把内置工具调用写入 mission.log（证据链）。
+
+    execution_tool 已在工具内部自写 [EXECUTION TOOL] 完整日志，这里跳过；
+    其余内置工具（http_get/http_post/dns_lookup/port_probe/whois 等）此前
+    不产生任何文件日志，导致报告员读不到网络请求证据、任务显得"空转"，
+    现统一在此补录，保证所有实际操作都有据可查。
+    """
+    if tool_name == "execution_tool":
+        return
+    try:
+        log_path = get_core_path(config.LOG_FILE_PATH)
+        with file_write_lock:
+            os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(
+                    f"\n[{tool_name}]\n"
+                    f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                    f"Args: {json.dumps(tool_args, ensure_ascii=False)[:1000]}\n"
+                    f"Output:\n{str(output)[:4000]}\n"
+                    + "=" * 80
+                    + "\n"
+                )
+    except Exception:
+        pass
+
+
 def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5):
     role_display = get_role_display_name(role_name)
     write_ui_log(f"[AGENT] 🎯 {role_display} 已接管任务，开始分析...")
@@ -689,6 +776,12 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5):
                 summary = summarize_tool_output(tool_name, out_str)
                 write_ui_log(f"[RESULT] 📥 工具 [{tool_name}] 结果: {summary}")
 
+                # 证据链: 内置工具调用写入 mission.log（execution_tool 自带日志跳过）
+                _log_tool_evidence(tool_name, tool_args, out_str)
+
+                # 资产提取来源: 记录工具真实输出（任务引擎每轮结束据此提取资产）
+                record_tool_result(tool_name, tool_args, out_str)
+
                 # 模块8: 记录工具调用到缓存（供后续 LLM 参考成功参数）
                 try:
                     from tool_cache import tool_cache as _tc
@@ -742,7 +835,8 @@ def strategist_node(state: PenTestState) -> PenTestState:
         f"{COT_INSTRUCTION}\n"
         f"{get_batch_hint()}\n"
         f"{get_work_dir_hint()}\n"
-        "你会收到任务描述、历史战况摘要（mission_history）和 mission.log 最新正文。\n"
+        + (f"{get_scene_hint()}\n" if get_scene_hint() else "")
+        + "你会收到任务描述、历史战况摘要（mission_history）和 mission.log 最新正文。\n"
         "mission.log 是权威证据源；mission_history 是先前轮次的摘要，供快速了解进展。\n"
         "你必须严格基于日志中出现的真实文本做判断，严禁编造未发生的发现。\n"
         "如果日志中包含 HTTP 响应、HTML、命令输出、报错、版本、框架指纹，"
@@ -811,7 +905,8 @@ def operator_node(state: PenTestState) -> PenTestState:
         f"{COT_INSTRUCTION}\n"
         f"{get_batch_hint()}\n"
         f"{get_work_dir_hint()}\n"
-        "【常见工具知识】aptools 目录可能包含以下知名工具（目录存在与否以 list 结果为准，"
+        + (f"{get_scene_hint()}\n" if get_scene_hint() else "")
+        + "【常见工具知识】aptools 目录可能包含以下知名工具（目录存在与否以 list 结果为准，"
         "但可根据需求主动查找对应工具目录）：nmap(端口扫描)、sqlmap(SQL注入)、"
         "dirsearch/ffuf(目录爆破)、fscan(内网扫描)、nuclei(漏洞扫描)、"
         "hydra(弱口令)、gobuster(目录/子域)、nikto(Web扫描)、masscan(快速端口扫描)、"
@@ -862,7 +957,7 @@ def auditor_node(state: PenTestState) -> PenTestState:
 def reporter_node(state: PenTestState) -> PenTestState:
     cfg = agents_config["reporter"]
     task = tasks_config["reporting_task"]
-    log_path = config.LOG_FILE_PATH
+    log_path = get_core_path(config.LOG_FILE_PATH)
 
     # 问题3: 使用带时间戳的报告文件名（由 GUI 预置到 state，或动态生成）
     md_path = state.get("report_md_path") or config.REPORT_FILE_PATH
@@ -890,58 +985,9 @@ def html_reporter_node(state: PenTestState) -> PenTestState:
     cfg = agents_config["html_reporter"]
     task = tasks_config["html_reporting_task"]
 
-    css_template = """
-:root {
---bg: #f9f9f9;
---card: #ffffff;
---text: #333333;
---meta: #666666;
---accent: #b91c1c;
---border: #dddddd;
-}
-body {
-font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
-background: var(--bg);
-color: var(--text);
-padding: 30px;
-line-height: 1.6;
-}
-.container {
-max-width: 900px;
-margin: 0 auto;
-background: var(--card);
-padding: 50px 60px;
-border: 1px solid #d1d5db;
-box-shadow: 0 4px 12px rgba(0,0,0,0.05);
-}
-h1 {
-font-size: 2.2rem;
-color: #111111;
-border-bottom: 3px solid var(--accent);
-padding-bottom: 15px;
-margin-bottom: 30px;
-text-transform: uppercase;
-letter-spacing: 1px;
-}
-h2 {
-font-size: 1.3rem;
-color: #1a1a1a;
-margin-top: 40px;
-margin-bottom: 15px;
-font-weight: bold;
-border-bottom: 1px solid var(--border);
-padding-bottom: 8px;
-}
-pre {
-background: #111827;
-color: #e5e7eb;
-padding: 15px;
-overflow-x: auto;
-border-left: 3px solid var(--accent);
-}
-table { width: 100%; border-collapse: collapse; margin: 25px 0; font-size: 0.9rem; }
-th, td { padding: 12px; border: 1px solid var(--border); }
-"""
+    # CSS 模板统一来自 report_template.py（调试预览与报告生成共用同一份样式）
+    from report_template import REPORT_CSS
+    css_template = REPORT_CSS
 
     # 问题3: 使用带时间戳的报告文件名（与 reporter 对应）
     md_path = state.get("report_md_path") or config.REPORT_FILE_PATH

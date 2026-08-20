@@ -263,3 +263,71 @@ def sanitize_html_output(html: str) -> str:
     html = re.sub(r"data\s*:\s*text/html", "data_:text/html", html, flags=re.IGNORECASE)
 
     return html
+
+
+# ============================================================
+# 5) 轻量命令沙箱（Windows Job Object，基于 pywin32）
+# 不依赖 VM/Docker：通过 Job Object 限制命令进程树的内存/进程数，
+# 关闭时自动终止全部子进程（防失控/僵尸）。
+# 任何一步失败都降级为无限制（不阻塞命令执行）。
+# ============================================================
+def create_job_limiter(memory_mb: int = 1024, max_procs: int = 20):
+    """创建 Windows Job Object，返回句柄；失败返回 None（降级无限制）。
+
+    - memory_mb: 作业总内存上限（MB），0 表示不限制
+    - max_procs: 作业内最大进程数，0 表示不限制
+    - 关闭句柄时自动终止作业内全部进程（KILL_ON_JOB_CLOSE）
+    """
+    try:
+        import win32job
+        job = win32job.CreateJobObject(None, "")
+        info = win32job.QueryInformationJobObject(
+            job, win32job.JobObjectExtendedLimitInformation
+        )
+        flags = info["BasicLimitInformation"]["LimitFlags"]
+        flags |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if max_procs:
+            flags |= win32job.JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            info["BasicLimitInformation"]["ActiveProcessLimit"] = max_procs
+        if memory_mb:
+            flags |= win32job.JOB_OBJECT_LIMIT_JOB_MEMORY
+            info["JobMemoryLimit"] = memory_mb * 1024 * 1024
+        info["BasicLimitInformation"]["LimitFlags"] = flags
+        win32job.SetInformationJobObject(
+            job, win32job.JobObjectExtendedLimitInformation, info
+        )
+        return job
+    except Exception:
+        return None
+
+
+def assign_to_job(hjob, pid: int):
+    """把指定 pid 进程加入 Job（失败忽略，降级）。"""
+    if not hjob:
+        return
+    try:
+        import win32api
+        import win32con
+        import win32job
+        hproc = win32api.OpenProcess(
+            win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
+            False,
+            int(pid),
+        )
+        if hproc:
+            win32job.AssignProcessToJobObject(hjob, hproc)
+            win32api.CloseHandle(hproc)
+    except Exception:
+        pass
+
+
+def close_job(hjob):
+    """终止作业内全部进程并关闭句柄（KILL_ON_JOB_CLOSE 兜底）。"""
+    if not hjob:
+        return
+    try:
+        import win32job
+        win32job.TerminateJobObject(hjob, 0)
+        win32job.CloseHandle(hjob)
+    except Exception:
+        pass

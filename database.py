@@ -21,15 +21,20 @@ def _now() -> str:
 
 
 def _conn() -> sqlite3.Connection:
+    # 性能优化: PRAGMA journal_mode=WAL 是持久设置，仅在 init_db 设置一次；
+    # 每次连接重复执行会引入额外开销（连接池场景影响明显）
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
 def init_db():
     """初始化所有表结构（幂等）。"""
     with _lock, _conn() as conn:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except Exception:
+            pass
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS projects (
@@ -78,6 +83,21 @@ def init_db():
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS scenes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT DEFAULT '',
+                prompt TEXT DEFAULT '',
+                is_builtin INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
             CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
@@ -245,6 +265,38 @@ def list_assets(project_id: int, asset_type: str | None = None) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+def list_assets_all() -> list[dict]:
+    """返回全部资产（跨项目），供全局清理/迁移使用。"""
+    with _lock, _conn() as conn:
+        rows = conn.execute("SELECT * FROM assets ORDER BY id ASC").fetchall()
+        return [dict(r) for r in rows]
+
+
+def asset_counts_by_project() -> dict:
+    """聚合统计各项目的资产类型数量（避免逐项目 list_assets 的 N+1 查询）。
+
+    返回: {project_id: {asset_type: count, ...}}
+    """
+    out: dict = {}
+    with _lock, _conn() as conn:
+        rows = conn.execute(
+            "SELECT project_id, asset_type, COUNT(*) AS c "
+            "FROM assets GROUP BY project_id, asset_type"
+        ).fetchall()
+    for r in rows:
+        out.setdefault(r["project_id"], {})[r["asset_type"]] = r["c"]
+    return out
+
+
+def list_assets_by_task(task_id: int) -> list[dict]:
+    """返回指定任务的资产（资产图谱数据源）。"""
+    with _lock, _conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM assets WHERE task_id=? ORDER BY id ASC", (task_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def delete_asset(asset_id: int):
     with _lock, _conn() as conn:
         conn.execute("DELETE FROM assets WHERE id=?", (asset_id,))
@@ -283,5 +335,147 @@ def all_settings() -> dict:
         return out
 
 
+# ==================== 场景（任务类型） ====================
+def list_scenes() -> list[dict]:
+    with _lock, _conn() as conn:
+        rows = conn.execute("SELECT * FROM scenes ORDER BY id ASC").fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_scene(scene_id: int) -> Optional[dict]:
+    with _lock, _conn() as conn:
+        r = conn.execute("SELECT * FROM scenes WHERE id=?", (scene_id,)).fetchone()
+        return dict(r) if r else None
+
+
+def create_scene(name: str, description: str = "", prompt: str = "",
+                 is_builtin: bool = False) -> int:
+    with _lock, _conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO scenes(name, description, prompt, is_builtin, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (name, description, prompt, 1 if is_builtin else 0, _now(), _now()),
+        )
+        return cur.lastrowid
+
+
+def delete_scene(scene_id: int):
+    with _lock, _conn() as conn:
+        # 内置场景不可删
+        conn.execute("DELETE FROM scenes WHERE id=? AND is_builtin=0", (scene_id,))
+
+
+# ==================== 用户（鉴权） ====================
+def get_user(username: str) -> Optional[dict]:
+    with _lock, _conn() as conn:
+        r = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        return dict(r) if r else None
+
+
+def create_user(username: str, password_hash: str, salt: str) -> bool:
+    """创建用户，已存在返回 False。"""
+    with _lock, _conn() as conn:
+        try:
+            conn.execute(
+                "INSERT INTO users(username, password_hash, salt, created_at) VALUES(?,?,?,?)",
+                (username, password_hash, salt, _now()),
+            )
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+
+def update_user_password(username: str, password_hash: str, salt: str):
+    with _lock, _conn() as conn:
+        conn.execute(
+            "UPDATE users SET password_hash=?, salt=? WHERE username=?",
+            (password_hash, salt, username),
+        )
+
+
 # 初始化
 init_db()
+
+# 内置场景种子（幂等 upsert：新环境插入，已存在则同步最新提示词）
+_BUILTIN_SCENES = [
+        ("企业自测", "授权范围内的企业安全自测，无测试限制，完整攻击链",
+         "【任务场景：企业安全自测（授权范围内，无测试限制）】\n"
+         "本场景为授权范围内的企业安全自测项目，甲方已签署授权协议，允许对指定范围内的系统进行完整安全评估。\n"
+         "■ 测试范围与边界：\n"
+         "- 目标以任务参数为准；授权范围内可自由测试，无方法限制\n"
+         "- 允许完整攻击链：信息收集→指纹识别→漏洞探测→漏洞利用→权限提升→内网横向（若在范围内）\n"
+         "- 自动化工具（nmap/dirsearch/sqlmap 等）与手动验证结合\n"
+         "■ 测试风格：\n"
+         "- 以「资产梳理 + 高危漏洞完整验证」为核心目标，产出可复现的漏洞证据\n"
+         "- 信息收集要全面：端口、服务、版本、Web 指纹、目录、API 端点\n"
+         "- 每个漏洞必须给出可复现的 PoC（命令 + 响应证据）\n"
+         "■ 报告要求：\n"
+         "- 漏洞按风险分级（高/中/低），说明影响面与修复建议\n"
+         "- 附完整证据链，便于甲方复现验证\n"
+         "■ 注意事项：\n"
+         "- 即使授权也不执行破坏性操作（数据删除/勒索类）\n"
+         "- 不触碰生产敏感数据（个人隐私）除非验证必要"),
+        ("SRC挖掘", "SRC 众测场景，测试细腻，善于发现非常规与逻辑漏洞",
+         "【任务场景：SRC 众测漏洞挖掘】\n"
+         "本场景为 SRC（安全应急响应中心）众测项目，奖励与漏洞质量、独特性挂钩。\n"
+         "■ 核心目标：\n"
+         "- 在合法范围内深度挖掘，追求「非常规漏洞」与「高质量漏洞」，而非大面积撒网\n"
+         "- 重点方向：业务逻辑漏洞（越权/水平垂直越权/IDOR）、支付逻辑（金额篡改/优惠券/重复支付）、"
+         "验证码与登录绕过、接口未授权、信息泄露（接口数据遍历）、SSRF、批量操作缺陷、URL 跳转等\n"
+         "■ 测试风格（细腻、克制）：\n"
+         "- 避免粗暴批量扫描（高频请求易触发 WAF/风控/封禁 IP）\n"
+         "- 优先手工精细化验证：逐参数测试、观察业务响应差异、构造边界条件\n"
+         "- 探测节奏放缓，必要时对请求去特征化（适当速率限制）\n"
+         "■ 报告要求：\n"
+         "- 每漏洞：触发条件、复现步骤、影响范围、危害评级、修复建议\n"
+         "- 突出漏洞对业务的实际影响与价值\n"
+         "■ 注意事项：\n"
+         "- 只在授权范围内测试；不下载/不外传用户数据\n"
+         "- 数据泄露类漏洞验证即可，严禁批量拉取真实数据"),
+        ("攻防对抗", "攻防演练场景，测试隐蔽、规避检测，擅长 bypass",
+         "【任务场景：红蓝攻防演练（对抗环境）】\n"
+         "本场景为攻防演练，目标环境部署防守方（蓝队）与安全设备（WAF/EDR/IDS/蜜罐）。\n"
+         "■ 核心目标：\n"
+         "- 在「被发现」与「完成任务」之间权衡，擅长规避检测与绕过安全设备\n"
+         "- 低噪音优先：避免高频探测、避免特征明显 payload、控制请求速率\n"
+         "- 擅长绕过：WAF 绕过（编码/大小写/分块传输）、EDR 规避（利用合法进程/白名单工具）、"
+         "流量伪装（利用正常业务请求）\n"
+         "- 被蓝队发现后快速调整策略（换入口/换手法/降速）\n"
+         "■ 测试风格：\n"
+         "- 侦察阶段：低速、低频、伪装成正常业务流量，避免触发告警规则\n"
+         "- 利用阶段：最小化利用，快速提取所需信息即收敛，不重复触发告警\n"
+         "- 优先利用已有凭据与合法渠道，减少暴力探测\n"
+         "■ 注意事项：\n"
+         "- 不破坏防守方设备；不进行可能瘫痪目标的攻击\n"
+         "- 尊重演练规则，不搞破坏性 DoS"),
+        ("CTF模式", "CTF 竞赛场景，优先使用 CTF 相关知识解题",
+         "【任务场景：CTF 竞赛（解题模式）】\n"
+         "本场景为 CTF（Capture The Flag）竞赛题目，目标是获取 flag（通常形如 flag{...} / ctf{...}）。\n"
+         "■ 核心思路：\n"
+         "- 出题人思维：识别题目类型（Web/Misc/Crypto/Reverse/Pwn），针对性找考点\n"
+         "- Web 常见考点：文件包含（LFI/RFI）、命令注入、反序列化（PHP/Java/Python）、"
+         "SSTI 模板注入、SQL 注入（报错/盲注）、XXE、文件上传绕过、JWT/会话伪造、"
+         "git 源码泄露（.git/）、备份文件、源码注释信息泄露\n"
+         "- Misc：隐写（图片/音频/流量包）、编码（Base64/Hex/Rot）、取证\n"
+         "- 拿到 flag 即胜利，不必追求完整攻击链\n"
+         "■ 测试风格：\n"
+         "- 快速信息收集（源码、注释、响应头、常见敏感路径）\n"
+         "- 优先尝试常见考点再深入；发现 flag 格式内容立即记录\n"
+         "■ 报告要求：\n"
+         "- 记录解题步骤与最终 flag"),
+]
+
+for _name, _desc, _prompt in _BUILTIN_SCENES:
+    _existing = None
+    with _lock, _conn() as _conn2:
+        _r = _conn2.execute("SELECT id FROM scenes WHERE name=?", (_name,)).fetchone()
+        if _r:
+            _existing = _r["id"]
+    if _existing:
+        with _lock, _conn() as _conn2:
+            _conn2.execute(
+                "UPDATE scenes SET description=?, prompt=?, updated_at=? WHERE id=?",
+                (_desc, _prompt, _now(), _existing),
+            )
+    else:
+        create_scene(_name, _desc, _prompt, is_builtin=True)

@@ -16,6 +16,9 @@ from security import (
     mission_control,
     file_write_lock,
     PathSandbox,
+    create_job_limiter,
+    assign_to_job,
+    close_job,
 )
 
 ensure_utf8_console()
@@ -55,12 +58,37 @@ def execution_tool(cmd: str) -> str:
         print(f"[SECURITY ALERT] Blocked command: {command} | reason: {reason}")
         return f"SECURITY ALERT: Command blocked due to security policy. ({reason})"
 
-    # --- 架构4: 停止检查 ---
+    # --- 架构4: 停止检查（per-task：单任务停止不影响其他任务） ---
+    from task_logging import get_stop_event
+    _stop_ev = get_stop_event()
+    if _stop_ev is not None and _stop_ev.is_set():
+        return "SYSTEM: 任务已被用户停止，命令未执行。"
     if mission_control.stopped:
         return "SYSTEM: 任务已被用户停止，命令未执行。"
 
     try:
         start_time = time.time()
+
+        # --- 轻量沙箱（无 VM/Docker）---
+        # 1) Windows Job Object: 限制内存/进程数，句柄关闭时自动终止全部子进程
+        # 2) 工作目录隔离: 命令在任务工作目录内运行
+        # 3) TEMP/TMP 隔离: 临时文件写入任务目录 _tmp，不污染系统临时目录
+        hjob = create_job_limiter(memory_mb=1024, max_procs=20)
+        cwd = None
+        env = None
+        try:
+            import agents as _ag
+            from task_logging import get_work_dir
+            twd = get_work_dir() or getattr(_ag, "TASK_WORK_DIR", "") or ""
+            if twd and os.path.isdir(twd):
+                cwd = twd
+                tmp = os.path.join(twd, "_tmp")
+                os.makedirs(tmp, exist_ok=True)
+                env = dict(os.environ)
+                env["TEMP"] = tmp
+                env["TMP"] = tmp
+        except Exception:
+            pass
 
         # 使用 Popen 以便支持停止按钮终止进程
         proc = subprocess.Popen(
@@ -68,7 +96,14 @@ def execution_tool(cmd: str) -> str:
             shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
         )
+        if hjob:
+            assign_to_job(hjob, proc.pid)
+        # per-task 子进程注册（单任务停止时只终止本任务进程）
+        from task_logging import register_proc as _reg_proc, unregister_proc as _unreg_proc
+        _reg_proc(proc)
         mission_control.register_proc(proc)
 
         try:
@@ -78,7 +113,10 @@ def execution_tool(cmd: str) -> str:
             stdout_text, stderr_text = proc.communicate()
             return f"执行超时(>500s)，已强制终止。\n{stdout_text.decode('utf-8', errors='replace')[:2000]}"
         finally:
+            _unreg_proc(proc)
             mission_control.unregister_proc(proc)
+            # 关闭 Job 句柄: 终止作业内全部子进程（防残留/僵尸进程）
+            close_job(hjob)
 
         duration = time.time() - start_time
 
@@ -112,8 +150,9 @@ def execution_tool(cmd: str) -> str:
             + "\n"
         )
 
-        # --- P1-8: 文件写入加锁 ---
-        log_path = config.LOG_FILE_PATH
+        # --- P1-8: 文件写入加锁（多任务: 写线程局部 core 日志） ---
+        from task_logging import get_core_path
+        log_path = get_core_path(config.LOG_FILE_PATH)
         with file_write_lock:
             os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
             with open(log_path, "a", encoding="utf-8") as logfile:
@@ -133,7 +172,8 @@ def execution_tool(cmd: str) -> str:
         return out
 
     except Exception as e:
-        log_path = config.LOG_FILE_PATH
+        from task_logging import get_core_path
+        log_path = get_core_path(config.LOG_FILE_PATH)
         with file_write_lock:
             os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
             with open(log_path, "a", encoding="utf-8") as logfile:

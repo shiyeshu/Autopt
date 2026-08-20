@@ -1,0 +1,1819 @@
+# server.py - AutoPT FastAPI 后端（Vue 前端）
+# ============================================================
+# 替换原 NiceGUI 前端（gui_app.py / gui_pages.py）的 Web 入口：
+#   - 提供 REST API 供 Vue SPA 调用（任务、日志轮询、项目/资产、
+#     历史会话、报告、设置、Agent、Skill、RAG）
+#   - 托管构建后的 Vue 前端（web/dist）
+# 任务执行逻辑与日志解析/着色规则保持与原 gui_app.py 一致。
+# ============================================================
+import sys
+import os
+import re
+import base64
+import asyncio
+import subprocess
+import threading
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from dotenv import load_dotenv
+
+from security import ensure_utf8_console, mission_control, file_write_lock
+from config import config
+from logbus import logbus
+from auth import auth_manager
+
+ensure_utf8_console()
+
+THIS_FILE = Path(__file__).resolve()
+TEAM_DIR = THIS_FILE.parent
+PROJECT_ROOT = config.PROJECT_ROOT
+
+sys.path.insert(0, str(TEAM_DIR))
+sys.path.insert(0, str(PROJECT_ROOT))
+
+env_path = PROJECT_ROOT / ".env"
+if env_path.exists():
+    load_dotenv(dotenv_path=env_path)
+
+os.environ.setdefault("OTEL_SDK_DISABLED", "true")
+
+LOG_FILE_PATH = config.LOG_FILE_PATH
+UI_LOG_FILE_PATH = config.UI_LOG_FILE_PATH
+
+from graph import create_assault_graph, create_reporting_graph
+
+import database as db
+import agent_manager
+import skill_manager
+import rag_store
+
+
+# ============================================================
+# 任务服务：与 gui_app.run_mission 等价，去掉 UI 元素依赖，
+# 改为直接写入 ui_mission.log（Vue 前端轮询读取）。
+# ============================================================
+ASSET_PATTERNS = {
+    "ip": re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
+    # URL: 排除空白/引号/反引号/尖括号/中文标点，避免把"`""、"：扫描目标"等噪音并入
+    "url": re.compile(r"https?://[^\s\"'<>`（（）【】「」『』，。；：！？、]+"),
+    "domain": re.compile(r"\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b"),
+    "port": re.compile(r"\b(\d{1,5})/(?:tcp|udp)\b"),
+}
+
+# URL 尾部噪音字符（清洗掉结尾的标点/引号/括号等）
+_URL_TRAIL_NOISE = ".,;:!?)]}·、。，；：！？）】》〉\"'`"
+# 合法 URL 校验（用于清理历史噪音记录）
+_URL_VALID_RE = re.compile(r"^https?://[^\s\"'<>`（）：]+$")
+
+
+def _clean_url(u: str) -> str:
+    """清洗 URL 尾部噪音字符。"""
+    return u.rstrip(_URL_TRAIL_NOISE)
+
+
+def _iter_valid_urls(text: str):
+    """提取文本中的有效 URL（格式清洗；来源已是工具真实输出，无需失败上下文过滤）。"""
+    for m in ASSET_PATTERNS["url"].finditer(text):
+        url = _clean_url(m.group(0))
+        if not url or url in ("http://", "https://"):
+            continue
+        yield url[:200]
+
+# 常见顶级域名白名单（判定域名用，避免把文件扩展名误判为域名）
+DOMAIN_TLDS = {
+    ".com", ".net", ".org", ".cn", ".io", ".xyz", ".info", ".top", ".site",
+    ".cc", ".me", ".dev", ".app", ".gov", ".edu", ".mil", ".int", ".co",
+    ".ai", ".cloud", ".run", ".pro", ".tech", ".online", ".store", ".shop",
+    ".vip", ".live", ".fun", ".club", ".biz", ".id", ".uk", ".jp", ".de",
+    ".fr", ".ru", ".kr", ".us", ".hk", ".tw", ".sg", ".au", ".ca", ".in",
+    ".br", ".mx", ".nl", ".se", ".no", ".fi", ".dk", ".pl", ".it", ".es",
+    ".ch", ".at", ".be", ".pt", ".gr", ".tr", ".il", ".ae", ".sa", ".za",
+}
+
+# 常见文件扩展名（明确排除，如 file.txt / logo.ico 不应判为域名）
+FILE_EXTENSIONS = {
+    ".txt", ".ico", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".bmp",
+    ".css", ".js", ".mjs", ".json", ".html", ".htm", ".xml", ".pdf", ".doc",
+    ".docx", ".xls", ".xlsx", ".zip", ".tar", ".gz", ".7z", ".rar", ".exe",
+    ".dll", ".so", ".dylib", ".mp3", ".mp4", ".avi", ".mov", ".wav", ".log",
+    ".md", ".py", ".sh", ".bat", ".php", ".asp", ".aspx", ".jsp", ".map",
+    ".woff", ".woff2", ".ttf", ".eot", ".csv", ".yaml", ".yml", ".lock",
+    ".min", ".crt", ".pem", ".key", ".cer", ".der", ".sql", ".db", ".bak",
+}
+
+# 注意：不再提取 vuln（漏洞）资产类型——按关键词从任务全文提取会把模型的
+# "思考/尝试方向"（如"尝试 SQL 注入"）误记为已发现漏洞，不可靠。
+# 漏洞发现以报告（reports/）与历史会话（messages）为准。
+
+
+def _is_valid_domain(d: str) -> bool:
+    """域名合法性判定：白名单顶级域名 + 排除纯 IP 与文件扩展名。"""
+    d = str(d).lower()
+    if not d or len(d) > 253:
+        return False
+    if re.match(r"^\d+\.\d+\.\d+\.\d+$", d):
+        return False
+    if any(d.endswith(ext) for ext in FILE_EXTENSIONS):
+        return False
+    if not any(d.endswith(tld) for tld in DOMAIN_TLDS):
+        return False
+    return True
+
+
+def _cleanup_legacy_assets():
+    """清理历史资产（启动时执行一次，幂等）：
+    - domain: 非白名单 TLD 的旧记录（如 favicon.ico / robots.txt / dicc.txt）
+    - vuln: 该资产类型已废弃，删除全部历史漏洞记录（含占位 CVE 与误判项）
+    - url: 含噪音字符/格式非法的记录（反引号、中文标点等）
+    """
+    try:
+        for a in db.list_assets_all():
+            if a["asset_type"] == "domain" and not _is_valid_domain(a["value"]):
+                db.delete_asset(a["id"])
+            elif a["asset_type"] == "vuln":
+                db.delete_asset(a["id"])
+            elif a["asset_type"] == "url" and not _URL_VALID_RE.match(a["value"]):
+                db.delete_asset(a["id"])
+    except Exception:
+        pass
+
+
+def _backfill_assets_from_history():
+    """历史资产补录（已废弃：资产提取来源收紧为"工具调用真实输出"，
+    历史任务未保存结构化工具结果，不再从模型文本补录，避免噪音）。"""
+    return
+
+
+def _extract_assets_from_tool_results(project_id, task_id, results: list):
+    """从工具调用真实输出提取资产（提取来源 = 工具调用，非模型文本）。
+
+    按工具输出格式判定成功：失败的探测输出（[HTTP GET 失败]/closed 端口等）
+    不产生资产；execution_tool 为真实命令执行输出，直接通用提取。
+    """
+    if not project_id or not results:
+        return
+    for tool_name, args, output in results:
+        text = str(output or "").strip()
+        if not text:
+            continue
+        if tool_name in ("http_get_tool", "http_post_tool"):
+            # 成功响应格式: "[HTTP] http://..."; 失败/异常输出不产生资产
+            if not text.startswith("[HTTP]"):
+                continue
+        elif tool_name == "dns_lookup_tool":
+            if not text.startswith("[DNS 解析]"):
+                continue
+        elif tool_name == "whois_lookup_tool":
+            if not text.startswith("[WHOIS 查询]"):
+                continue
+        elif tool_name == "port_probe_tool":
+            # 仅 open 端口记为资产（closed/filtered 不算）
+            if "状态: open" not in text:
+                continue
+            pm = re.search(r"\[端口探测\]\s*([^\s:]+):(\d+)", text)
+            if pm:
+                db.add_asset(project_id, "port", f"{pm.group(2)}/tcp",
+                             detail=pm.group(1), source="任务执行", task_id=task_id)
+            continue
+        elif tool_name != "execution_tool":
+            # file_read/list_custom 等输出不产生资产
+            continue
+        _extract_assets_to_project(project_id, task_id, text)
+
+
+def _extract_assets_to_project(project_id, task_id, text: str):
+    """从执行结果文本中提取资产（IP/URL/域名/端口；漏洞资产类型已废弃不提取）。"""
+    if not project_id or not text:
+        return
+    text = str(text)
+    for m in ASSET_PATTERNS["port"].finditer(text):
+        db.add_asset(project_id, "port", m.group(0), source="任务执行", task_id=task_id)
+    for url in _iter_valid_urls(text):
+        db.add_asset(project_id, "url", url, source="任务执行", task_id=task_id)
+    seen = set()
+    for m in ASSET_PATTERNS["ip"].finditer(text):
+        ip = m.group(0)
+        if ip.startswith(("127.", "0.", "255.", "169.254")):
+            continue
+        if ip in seen:
+            continue
+        seen.add(ip)
+        db.add_asset(project_id, "ip", ip, source="任务执行", task_id=task_id)
+    for m in ASSET_PATTERNS["domain"].finditer(text):
+        d = m.group(0).lower()
+        if not _is_valid_domain(d):
+            continue
+        db.add_asset(project_id, "domain", d[:200], source="任务执行", task_id=task_id)
+
+
+def _merge_trace_lines(lines: list) -> list:
+    """合并连续 [THOUGHT]/[REPLY] 流式分段为完整段落（归档到 messages 表用）。
+
+    流式输出按 0.3s/200字符 分批 flush，同一条思考/回复被拆成多行，
+    这里把"前缀(类型+角色+冒号) 相同"的连续行合并，避免归档时碎片化。
+    """
+    merged: list = []
+    for line in lines:
+        line = str(line)
+        if line.startswith(("[THOUGHT]", "[REPLY]")):
+            m = re.match(r"^(\[[A-Z]+\][^\n]*?(?:思考|返回):)\s*(.*)$", line, re.S)
+            if not m:
+                merged.append(line)
+                continue
+            prefix, content = m.group(1), m.group(2)
+            if merged and merged[-1].startswith(prefix):
+                prev = merged[-1]
+                body = prev[len(prefix):].lstrip()
+                if not body or body.endswith("⏎") or content.startswith("⏎"):
+                    merged[-1] = prefix + " " + (body + content)
+                else:
+                    merged[-1] = prefix + " " + body + " " + content
+            else:
+                merged.append(prefix + " " + content)
+        else:
+            merged.append(line)
+    return merged
+
+
+def _load_resume_context(task_id) -> dict:
+    """加载历史任务上下文，供续跑任务注入（初始 mission_history + 轮次基准）。
+
+    内容 = 每轮四件套（assistant）+ 流式思考/回复（trace），拼成 mission_history，
+    Strategist 会作为"历史战况摘要"读到，从而实现真正的"从上次进度继续"。
+    """
+    ctx = {"history": "", "round_base": 0}
+    if not task_id:
+        return ctx
+    try:
+        t = db.get_task(task_id)
+        if not t:
+            return ctx
+        ctx["round_base"] = int(t.get("current_round") or 0)
+        msgs = db.list_messages(task_id)
+        parts = []
+        for m in msgs:
+            if m["role"] == "assistant" and m.get("content", "").strip():
+                parts.append(f"[历史任务 Round {m.get('round', 0)}]\n{m['content'].strip()}")
+        for m in msgs:
+            if m["role"] == "trace" and m.get("content", "").strip():
+                parts.append(m["content"].strip())
+        # 完整保留历史上下文（不设字符上限）
+        ctx["history"] = "\n\n".join(parts)
+    except Exception:
+        pass
+    return ctx
+
+
+class MissionWorker:
+    """单个任务的执行器（独立日志文件、状态、停止事件，支持并发）。"""
+
+    def __init__(self, task_id, target, max_rounds, project_id, ui_log_path,
+                 core_log_path, resume_ctx, scene_prompt, task_dir):
+        self.task_id = task_id
+        self.target = target
+        self.max_rounds = int(max_rounds)
+        self.project_id = project_id
+        self.ui_log_path = ui_log_path
+        self.core_log_path = core_log_path
+        self.resume_ctx = resume_ctx
+        self.scene_prompt = scene_prompt
+        self.task_dir = task_dir
+        self.thread = None
+        self.running = False
+        self.status = "idle"  # idle / running / stopping / completed / failed
+        self.current_report = {"md": "", "html": ""}
+        self.last_error = ""
+        self.current_round = 0
+        self.stop_event = threading.Event()
+
+    def to_dict(self) -> dict:
+        return {
+            "running": self.running,
+            "status": self.status,
+            "report": self.current_report,
+            "last_error": self.last_error,
+            "target": self.target,
+            "task_id": self.task_id,
+            "current_round": self.current_round,
+            "max_rounds": self.max_rounds,
+        }
+
+    def _write_log(self, text: str):
+        # 方案D: 同步推送到内存管道（前端 WebSocket 实时接收，按任务分流）
+        try:
+            logbus.append("ui", text, task_id=self.task_id)
+        except Exception:
+            pass
+        try:
+            with file_write_lock:
+                os.makedirs(os.path.dirname(self.ui_log_path) or ".", exist_ok=True)
+                with open(self.ui_log_path, "a", encoding="utf-8") as f:
+                    f.write(text + "\n")
+        except Exception:
+            pass
+
+    def _notify(self):
+        """任务状态变化时广播 mission 事件（按任务）。"""
+        try:
+            logbus.broadcast_mission(self.to_dict(), task_id=self.task_id)
+        except Exception:
+            pass
+
+    def stop(self) -> bool:
+        """请求停止本任务：置位停止事件 + 终止本任务子进程（不影响其他任务）。"""
+        if self.running:
+            self.stop_event.set()
+            try:
+                from task_logging import terminate_task_procs
+                terminate_task_procs(self.task_id)
+            except Exception:
+                pass
+            self.status = "stopping"
+            self._notify()
+            return True
+        return False
+
+    def run(self):
+        """任务主流程（worker 线程入口）。"""
+        from task_logging import set_task_context
+        set_task_context(
+            task_id=self.task_id,
+            ui_path=self.ui_log_path,
+            core_path=self.core_log_path,
+            scene_hint=self.scene_prompt,
+            stop_event=self.stop_event,
+            work_dir=self.task_dir,
+        )
+        target = self.target
+        max_rounds = self.max_rounds
+        task_id = self.task_id
+        project_id = self.project_id
+        try:
+            if not os.environ.get("OPENAI_API_KEY") and not any(
+                os.environ.get(f"{role}_API_KEY")
+                for role in ["STRATEGIST", "DEPUTY", "OPERATOR", "AUDITOR"]
+            ):
+                raise ValueError("API Keys not found!")
+
+            assault_graph = create_assault_graph()
+            reporting_graph = create_reporting_graph()
+
+            # 续跑: 初始 mission_history 注入历史任务上下文，轮次从历史接续
+            resume_ctx = self.resume_ctx or {"history": "", "round_base": 0}
+            mission_history = resume_ctx.get("history", "") or ""
+            round_base = int(resume_ctx.get("round_base") or 0)
+            total_rounds = round_base + max_rounds
+
+            # 循环检测状态（防 AI 重复循环）
+            last_signature = ""
+            repeat_count = 0
+            no_progress_count = 0
+
+            for i in range(1, max_rounds + 1):
+                # 架构4: 停止检查（per-task）
+                if self.stop_event.is_set():
+                    self._write_log("[ERROR] ⏹ 用户请求停止，终止任务")
+                    break
+
+                cur_round = round_base + i
+                self.current_round = cur_round
+                self._write_log(f"🔥 Round {cur_round}/{total_rounds} 开始")
+
+                state = {
+                    "target": target,
+                    "mission_history": mission_history,
+                    "strategy": "",
+                    "deputy_requirement": "",
+                    "operator_command": "",
+                    "execution_result": "",
+                    "final_report": "",
+                    "final_html": "",
+                }
+
+                round_state = assault_graph.invoke(state)
+
+                # 循环检测: 策略/命令签名连续相同 → 注入"停止重复"系统提示
+                strategy_text = str(round_state.get("strategy", "") or "").strip()
+                cmd_text = str(round_state.get("operator_command", "") or "").strip()
+                result_text = str(round_state.get("execution_result", "") or "").strip()
+                signature = f"策略:{strategy_text}\n命令:{cmd_text}"
+                if signature and signature == last_signature:
+                    repeat_count += 1
+                else:
+                    repeat_count = 0
+                    last_signature = signature
+                if repeat_count >= 2:
+                    mission_history += (
+                        "\n[系统提示] 检测到连续 "
+                        f"{repeat_count + 1} 轮策略/命令完全相同，说明当前思路陷入循环。"
+                        "请立即停止重复，改用全新思路：换用不同工具、不同参数、"
+                        "不同端口/路径，或先诊断为什么执行没有进展。"
+                    )
+                    self._write_log(
+                        f"⚠️ 检测到策略/命令重复循环（连续 {repeat_count + 1} 轮），已注入系统提示"
+                    )
+                    repeat_count = 0
+
+                # 连续无执行结果检测
+                no_progress = (result_text == "" or result_text == "无输出")
+                if no_progress:
+                    no_progress_count += 1
+                else:
+                    no_progress_count = 0
+                if no_progress_count >= 3:
+                    mission_history += (
+                        "\n[系统提示] 检测到连续多轮没有实际执行输出。"
+                        "请检查：命令是否真正执行、工具路径是否存在、目标是否可达；"
+                        "尝试更简单的探测命令，或改变攻击方向。"
+                    )
+                    self._write_log("⚠️ 检测到连续多轮无输出，已注入系统提示")
+                    no_progress_count = 0
+
+                # 跨轮累积: 把本轮执行结果摘要追加进 mission_history（不设总长上限）
+                if round_state.get("execution_result"):
+                    result_summary = str(round_state["execution_result"]).strip()
+                    if result_summary and result_summary != "无输出":
+                        mission_history += (
+                            f"\n[Round {cur_round} 执行结果]\n{result_summary[:2000]}"
+                        )
+
+                # 模块5(修复): 每轮保存完整上下文到历史
+                try:
+                    if task_id:
+                        round_parts = []
+                        if round_state.get("strategy"):
+                            round_parts.append(f"策略: {round_state['strategy']}")
+                        if round_state.get("deputy_requirement"):
+                            round_parts.append(f"需求: {round_state['deputy_requirement']}")
+                        if round_state.get("operator_command"):
+                            round_parts.append(f"命令: {round_state['operator_command']}")
+                        if round_state.get("execution_result"):
+                            round_parts.append(f"结果: {str(round_state['execution_result'])}")
+                        if round_parts:
+                            db.add_message(task_id, "assistant", "\n".join(round_parts), agent_name="任务轮次", round=cur_round)
+                            db.update_task(task_id, current_round=cur_round)
+                except Exception:
+                    pass
+
+                # 模块4(收紧来源): 资产提取只来自工具调用真实输出（per-task）
+                try:
+                    from task_logging import take_tool_results as _tt
+                    _extract_assets_from_tool_results(
+                        project_id, task_id, _tt(task_id)
+                    )
+                except Exception:
+                    pass
+
+                # 模块12: 归档当轮流式思考/回复（role=trace）
+                try:
+                    from task_logging import take_trace
+                    trace_lines = take_trace(task_id)
+                    if task_id and trace_lines:
+                        merged = _merge_trace_lines(trace_lines)
+                        if merged:
+                            db.add_message(task_id, "trace", "\n".join(merged),
+                                           agent_name="思考与回复", round=cur_round)
+                except Exception:
+                    pass
+
+                self._write_log(f"[RESULT] ✅ Round {cur_round} 完成")
+
+            if self.stop_event.is_set():
+                self._write_log("[ERROR] ⏹ 任务已停止，跳过报告生成")
+            else:
+                self._write_log("[AGENT] 📊 生成报告...")
+
+                # 问题3: 生成带时间戳的报告文件名
+                report_md_path, report_html_path = config.get_timestamped_report_paths(target)
+                self._write_log(f"[INFO] 📄 报告将保存为: {os.path.basename(report_md_path)}")
+
+                report_state = {
+                    "target": target,
+                    "mission_history": "",
+                    "strategy": "",
+                    "deputy_requirement": "",
+                    "operator_command": "",
+                    "execution_result": "",
+                    "final_report": "",
+                    "final_html": "",
+                    "report_md_path": report_md_path,
+                    "report_html_path": report_html_path,
+                }
+
+                report_state = reporting_graph.invoke(report_state)
+
+                self._write_log("🎉 任务完成！")
+                self.status = "completed"
+                self._notify()
+
+                # 报告生成阶段也会调用工具，补提一次资产
+                try:
+                    from task_logging import take_tool_results as _tt
+                    _extract_assets_from_tool_results(
+                        project_id, task_id, _tt(task_id)
+                    )
+                except Exception:
+                    pass
+
+                if os.path.exists(report_md_path):
+                    self.current_report["md"] = report_md_path
+                    self._write_log(f"[RESULT] ✅ MD 报告已生成: {os.path.basename(report_md_path)}")
+
+                if os.path.exists(report_html_path):
+                    self.current_report["html"] = report_html_path
+                    self._write_log(f"[RESULT] ✅ HTML 报告已生成: {os.path.basename(report_html_path)}")
+
+                # 漏洞情报补充: 扫描报告中的 CVE，自动查询神龙漏洞库并追加附录
+                try:
+                    _enrich_report_with_cve(report_md_path, report_html_path)
+                    if os.path.exists(report_md_path):
+                        self._write_log("📚 已补充漏洞情报附录（神龙漏洞库）")
+                except Exception:
+                    pass
+
+        except Exception as e:
+            self.last_error = str(e)
+            self.status = "failed"
+            self._write_log(f"[ERROR] ❌ 任务失败: {str(e)}")
+
+        finally:
+            self.running = False
+            if self.status in ("running", "stopping"):
+                self.status = "idle"
+            self._notify()
+            # 模块12(兜底): 归档残留的流式思考/回复
+            try:
+                from task_logging import take_trace
+                leftover = take_trace(task_id)
+                if task_id and leftover:
+                    merged = _merge_trace_lines(leftover)
+                    if merged:
+                        db.add_message(task_id, "trace", "\n".join(merged),
+                                       agent_name="思考与回复", round=0)
+            except Exception:
+                pass
+            # 模块5: 更新任务状态（历史会话用）
+            try:
+                if task_id:
+                    status = "stopped" if self.stop_event.is_set() else "completed"
+                    db.update_task(task_id, status=status)
+            except Exception:
+                pass
+            # 清理任务工作目录残留? 保留目录（审计用）
+
+
+class MissionManager:
+    """多任务管理器：并发运行多个任务，各任务独立 worker。"""
+
+    def __init__(self):
+        self._workers: dict = {}
+        self._lock = threading.Lock()
+        self.active_task_id = None
+
+    def _get(self, task_id):
+        with self._lock:
+            return self._workers.get(task_id)
+
+    def start(self, target: str, max_rounds: int, poll_interval: float,
+              project_id=None, task_title: str = "", resume_task_id=None, scene_id=None):
+        target = (target or "").strip()
+        if not target:
+            raise ValueError("目标不能为空")
+
+        # 清理已结束的 worker（保留最近 5 个）
+        self.cleanup()
+
+        # 问题修复: 未指定项目时归入固定的"临时项目"
+        if project_id is None:
+            project_id = db.get_or_create_project("临时项目")
+
+        # 场景提示
+        scene_prompt = ""
+        scene_name = ""
+        if scene_id:
+            _sc = db.get_scene(scene_id)
+            if _sc:
+                scene_prompt = _sc.get("prompt") or ""
+                scene_name = _sc.get("name") or ""
+
+        # 模块3/5: 创建任务记录
+        task_id = db.create_task(project_id, task_title or target, target, max_rounds=int(max_rounds))
+        try:
+            db.add_message(task_id, "user", f"目标: {target}，最大轮次: {max_rounds}")
+        except Exception:
+            pass
+
+        # 功能优化5: 任务专属工作目录
+        try:
+            import agents as _agents
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_target = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(target)).strip("_")[:40] or "target"
+            task_dir = config.PROJECT_ROOT / "task_workspace" / f"{ts}_{safe_target}"
+            task_dir.mkdir(parents=True, exist_ok=True)
+            _agents.set_task_work_dir(str(task_dir))
+        except Exception:
+            task_dir = config.PROJECT_ROOT / "task_workspace"
+            task_dir.mkdir(parents=True, exist_ok=True)
+
+        # 每任务独立日志文件（logs/ 目录）
+        logs_dir = PROJECT_ROOT / "logs"
+        logs_dir.mkdir(exist_ok=True)
+        ui_log_path = str(logs_dir / f"ui_{task_id}.log")
+        core_log_path = str(logs_dir / f"mission_{task_id}.log")
+
+        # 写日志文件头
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for p, tag in ((ui_log_path, "UI"), (core_log_path, "CORE")):
+            with file_write_lock:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(f"=== {tag} 日志启动 {now_str} ===\n")
+                    f.write(f"目标: {target}\n")
+                    f.write(f"最大轮次数: {max_rounds}\n")
+                    f.write("=" * 80 + "\n\n")
+
+        # 续跑: 加载历史任务上下文
+        resume_ctx = _load_resume_context(resume_task_id)
+
+        worker = MissionWorker(
+            task_id, target, max_rounds, project_id,
+            ui_log_path, core_log_path, resume_ctx, scene_prompt, str(task_dir),
+        )
+        worker.running = True
+        worker.status = "running"
+        with self._lock:
+            self._workers[task_id] = worker
+        self.active_task_id = task_id
+
+        worker._write_log(f"🚀 任务启动 - 目标: {target}")
+        if scene_name:
+            worker._write_log(f"🎯 场景: {scene_name}")
+        if resume_task_id:
+            worker._write_log(
+                f"🔄 续跑任务: 已加载历史任务 #{resume_task_id} 的上下文"
+                f"（已有 {resume_ctx['round_base']} 轮，将从 Round {resume_ctx['round_base'] + 1} 继续）"
+            )
+        worker._write_log(f"📁 任务工作目录: {task_dir.name}")
+        worker._notify()
+
+        worker.thread = threading.Thread(
+            target=worker.run, daemon=True, name=f"mission-{task_id}"
+        )
+        worker.thread.start()
+        return worker.to_dict()
+
+    def stop(self, task_id=None):
+        """停止指定任务（默认最近启动的任务）。"""
+        tid = task_id or self.active_task_id
+        worker = self._get(tid)
+        if worker and worker.running:
+            return worker.stop()
+        return False
+
+    def status(self, task_id=None):
+        """单任务状态（默认最近启动的任务）。"""
+        tid = task_id or self.active_task_id
+        worker = self._get(tid)
+        if worker:
+            return worker.to_dict()
+        return {
+            "running": False, "status": "idle",
+            "report": {"md": "", "html": ""}, "last_error": "",
+            "target": "", "task_id": None,
+            "current_round": 0, "max_rounds": 0,
+        }
+
+    def list_status(self) -> list:
+        """所有任务状态（运行中 worker + 最近 DB 任务），供前端任务列表。"""
+        with self._lock:
+            workers = list(self._workers.values())
+        out = [w.to_dict() for w in workers]
+        try:
+            known = {w.task_id for w in workers}
+            for t in db.list_tasks()[:20]:
+                if t["id"] in known:
+                    continue
+                out.append({
+                    "running": False,
+                    "status": t.get("status"),
+                    "report": {"md": "", "html": ""},
+                    "last_error": "",
+                    "target": t.get("target"),
+                    "task_id": t["id"],
+                    "current_round": t.get("current_round"),
+                    "max_rounds": t.get("max_rounds"),
+                })
+        except Exception:
+            pass
+        return out
+
+    def ui_log_path(self, task_id) -> str:
+        worker = self._get(task_id)
+        if worker:
+            return worker.ui_log_path
+        # 兼容旧路径（无 worker 时回退全局）
+        return UI_LOG_FILE_PATH
+
+    def cleanup(self):
+        """清理已结束的 worker（保留最近 5 个）。"""
+        with self._lock:
+            done = [tid for tid, w in self._workers.items() if not w.running]
+            for tid in done[:-5]:
+                self._workers.pop(tid, None)
+
+
+mission_manager = MissionManager()
+
+
+
+# ============================================================
+# FastAPI 应用
+# ============================================================
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 方案D: 注入主事件循环，供工作线程跨线程投递 WS 广播
+    logbus.attach_loop(asyncio.get_running_loop())
+    # 清理历史误判资产（幂等）：假域名、噪音 URL 等
+    _cleanup_legacy_assets()
+    yield
+
+
+app = FastAPI(title="AutoPT", version="2.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------- 鉴权中间件（API 全部需要登录，白名单除外） ----------
+_PUBLIC_API_PATHS = {"/api/auth/login", "/api/health"}
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
+        # 优先 Header；window.open/iframe 下载场景无法带 Header，回退 query ?token=
+        token = request.headers.get("authorization", "").replace("Bearer ", "").strip()
+        if not token:
+            token = request.query_params.get("token", "")
+        if not auth_manager.validate(token):
+            return JSONResponse({"detail": "未登录或登录已过期"}, status_code=401)
+    return await call_next(request)
+
+
+def _bearer_token(request: Request) -> str:
+    return request.headers.get("authorization", "").replace("Bearer ", "").strip()
+
+
+# ---------- 请求体模型 ----------
+class MissionStartReq(BaseModel):
+    target: str
+    max_rounds: int = 3
+    poll_interval: float = 2.0
+    project_id: int | None = None
+    task_title: str = ""
+    resume_task_id: int | None = None
+    scene_id: int | None = None
+
+
+class InterruptReq(BaseModel):
+    text: str = ""
+
+
+class ProjectCreateReq(BaseModel):
+    name: str
+    description: str = ""
+
+
+class SceneCreateReq(BaseModel):
+    name: str
+    description: str = ""
+    prompt: str = ""
+
+
+class ResumeReq(BaseModel):
+    requirement: str = ""
+    target: str = ""
+
+
+class EnvSaveReq(BaseModel):
+    updates: dict = {}
+
+
+class AgentCreateReq(BaseModel):
+    key: str
+    role: str
+    goal: str = ""
+    backstory: str = ""
+    tools: list = []
+    enabled: bool = True
+
+
+class AgentUpdateReq(BaseModel):
+    role: str = ""
+    goal: str = ""
+    backstory: str = ""
+    tools: list = []
+    enabled: bool | None = None
+
+
+class SkillCreateReq(BaseModel):
+    name: str
+    title: str = ""
+    description: str = ""
+    content: str = ""
+
+
+class RagEntryReq(BaseModel):
+    title: str
+    content: str
+    category: str = "general"
+
+
+class RagCollectReq(BaseModel):
+    task_id: int
+    task_title: str = ""
+
+
+class RagSearchReq(BaseModel):
+    query: str
+    limit: int = 5
+    category: str | None = None
+
+
+class ReportsDeleteReq(BaseModel):
+    names: list[str] = []
+
+
+# ---------- 健康检查 / 概览 ----------
+@app.get("/api/health")
+def health():
+    return {"ok": True, "app": "AutoPT", "version": "2.0"}
+
+
+# ---------- 鉴权 ----------
+class LoginReq(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePwdReq(BaseModel):
+    old_password: str
+    new_password: str
+
+
+@app.post("/api/auth/login")
+def login(req: LoginReq):
+    if not auth_manager.verify_login(req.username, req.password):
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    token = auth_manager.create_token(req.username)
+    return {"token": token, "username": req.username}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request):
+    auth_manager.revoke(_bearer_token(request))
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    username = auth_manager.validate(_bearer_token(request))
+    if not username:
+        raise HTTPException(status_code=401, detail="未登录或登录已过期")
+    return {"username": username}
+
+
+@app.post("/api/auth/password")
+def change_password(request: Request, req: ChangePwdReq):
+    username = auth_manager.validate(_bearer_token(request))
+    if not username:
+        raise HTTPException(status_code=401, detail="未登录或登录已过期")
+    if not req.new_password or len(req.new_password) < 6:
+        raise HTTPException(status_code=400, detail="新密码至少 6 位")
+    if not auth_manager.change_password(username, req.old_password, req.new_password):
+        raise HTTPException(status_code=400, detail="旧密码错误")
+    return {"ok": True}
+
+
+@app.get("/api/overview")
+def overview():
+    """首页概览统计。"""
+    tasks = db.list_tasks()
+    projects = db.list_projects()
+    assets_total = sum(len(db.list_assets(p["id"])) for p in projects)
+    reports_dir = PROJECT_ROOT / "reports"
+    report_count = 0
+    if reports_dir.exists():
+        report_count = len([f for f in reports_dir.iterdir()
+                            if f.is_file() and f.suffix.lower() in (".md", ".html")])
+    return {
+        "task_count": len(tasks),
+        "project_count": len(projects),
+        "asset_count": assets_total,
+        "report_count": report_count,
+        "mission": mission_status(),
+    }
+
+
+# ---------- 任务控制（多任务并发） ----------
+@app.post("/api/mission/start")
+def mission_start(req: MissionStartReq):
+    try:
+        result = mission_manager.start(
+            target=req.target,
+            max_rounds=req.max_rounds,
+            poll_interval=req.poll_interval,
+            project_id=req.project_id,
+            task_title=req.task_title,
+            resume_task_id=req.resume_task_id,
+            scene_id=req.scene_id,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return result
+
+
+@app.post("/api/mission/stop")
+def mission_stop(task_id: int | None = None):
+    stopped = mission_manager.stop(task_id)
+    return {"stopped": stopped, **mission_manager.status(task_id)}
+
+
+@app.post("/api/interrupt")
+def interrupt(req: InterruptReq):
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="请输入要插入的需求")
+    import agents as _agents
+    _agents.add_interrupt_request(text)
+    return {"ok": True}
+
+
+def mission_status() -> dict:
+    """兼容接口: 最近启动任务的状态（前端任务列表用 /api/missions）。"""
+    st = mission_manager.status()
+    return {
+        "running": st["running"],
+        "status": st["status"],
+        "report": st["report"],
+        "last_error": st["last_error"],
+        "target": st["target"],
+        "last_task_id": st["task_id"],
+    }
+
+
+@app.get("/api/mission/status")
+def get_mission_status(task_id: int | None = None):
+    return mission_manager.status(task_id)
+
+
+@app.get("/api/missions")
+def list_missions():
+    """所有任务状态（任务列表：运行中 + 最近任务）。"""
+    return mission_manager.list_status()
+
+
+# ---------- 场景（任务类型） ----------
+@app.get("/api/scenes")
+def list_scenes():
+    return db.list_scenes()
+
+
+@app.post("/api/scenes")
+def create_scene(req: SceneCreateReq):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="场景名称不能为空")
+    db.create_scene(name, req.description.strip(), req.prompt.strip())
+    return {"ok": True}
+
+
+@app.delete("/api/scenes/{scene_id}")
+def delete_scene(scene_id: int):
+    db.delete_scene(scene_id)
+    return {"ok": True}
+
+
+# ---------- 日志轮询（与原 LogPollingManager 语义一致） ----------
+@app.get("/api/logs/poll")
+def logs_poll(position: int = 0, size: int = 0, meta_only: int = 0, task_id: int | None = None):
+    """meta_only=1 时只返回文件尾部游标（position/size），不返回内容。
+    多任务: task_id 指定读取某任务的日志文件（默认最近任务）。"""
+    log_path = mission_manager.ui_log_path(task_id)
+    try:
+        if not os.path.exists(log_path):
+            return {"position": 0, "size": 0, "content": "", "mission": mission_manager.status(task_id)}
+
+        current_size = os.path.getsize(log_path)
+
+        # 文件被截断（新任务重建）→ 从头读
+        if current_size < size:
+            position = 0
+
+        if meta_only:
+            return {
+                "position": current_size,
+                "size": current_size,
+                "content": "",
+                "mission": mission_manager.status(task_id),
+            }
+
+        if current_size == size:
+            return {"position": position, "size": current_size, "content": "", "mission": mission_manager.status(task_id)}
+
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+            f.seek(position)
+            new_content = f.read()
+            new_position = f.tell()
+
+        # 与 gui_app 相同：去除"文件读取成功"等冗余信息
+        new_content = re.sub(r"\(文件大小:\s*\d+\s*字符\)\s*完整内容：?", "", new_content)
+
+        return {
+            "position": new_position,
+            "size": current_size,
+            "content": new_content,
+            "mission": mission_manager.status(task_id),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"日志轮询错误: {str(e)}")
+
+
+@app.get("/api/logs/clear")
+def logs_clear():
+    """清空当前终端显示（不触碰任务日志文件）。"""
+    return {"ok": True}
+
+
+# ---------- DEBUG-ONLY: 报告样式预览（临时调试用，后续删除） ----------
+@app.get("/api/debug/report-preview")
+def debug_report_preview():
+    """返回内置示例报告 HTML，用于调试报告样式（不依赖 LLM、不耗 token）。"""
+    from report_template import build_preview_html
+    return Response(content=build_preview_html(), media_type="text/html; charset=utf-8")
+
+
+# ---------- 方案D: WebSocket 实时日志推送 ----------
+@app.websocket("/ws/logs")
+async def ws_logs(websocket: WebSocket):
+    """实时日志通道：写入即推送（毫秒级）。
+    协议（JSON 文本）：
+      服务端 → {type: hello|log|mission|resync|pong}
+      客户端 → {type: resume, last_seq} | {type: ping}
+    连接需携带 ?token= 登录 token（鉴权）；?task_id= 订阅指定任务的日志流。
+    """
+    token = websocket.query_params.get("token", "")
+    if not auth_manager.validate(token):
+        await websocket.close(code=4401)
+        return
+    task_id = websocket.query_params.get("task_id")
+    try:
+        task_id = int(task_id) if task_id else None
+    except (TypeError, ValueError):
+        task_id = None
+    await websocket.accept()
+    await logbus.handle_connection(websocket, task_id=task_id)
+
+
+# ---------- 项目与资产 ----------
+@app.get("/api/projects")
+def list_projects():
+    projects = db.list_projects()
+    # 性能优化: 用单条聚合查询统计各项目资产数量，替代逐项目 list_assets（N+1）
+    counts = db.asset_counts_by_project()
+    for p in projects:
+        p["assets"] = []
+        p["asset_counts"] = counts.get(p["id"], {})
+    return projects
+
+
+@app.post("/api/projects")
+def create_project(req: ProjectCreateReq):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="项目名称不能为空")
+    pid = db.get_or_create_project(name)
+    if req.description.strip():
+        db.update_project(pid, description=req.description.strip())
+    return {"id": pid, "name": name}
+
+
+@app.delete("/api/projects/{project_id}")
+def delete_project(project_id: int):
+    db.delete_project(project_id)
+    return {"ok": True}
+
+
+@app.get("/api/projects/{project_id}/assets")
+def list_project_assets(project_id: int):
+    return db.list_assets(project_id)
+
+
+@app.delete("/api/assets/{asset_id}")
+def delete_asset(asset_id: int):
+    db.delete_asset(asset_id)
+    return {"ok": True}
+
+
+# ---------- 历史会话 ----------
+@app.get("/api/tasks")
+def list_tasks(project_id: int | None = None):
+    return db.list_tasks(project_id)
+
+
+@app.get("/api/tasks/{task_id}")
+def get_task(task_id: int):
+    t = db.get_task(task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return t
+
+
+@app.get("/api/tasks/{task_id}/messages")
+def list_task_messages(task_id: int):
+    return db.list_messages(task_id)
+
+
+@app.get("/api/tasks/{task_id}/assets")
+def list_task_assets(task_id: int):
+    """指定任务的资产（资产图谱数据源）。"""
+    return db.list_assets_by_task(task_id)
+
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: int):
+    db.delete_task(task_id)
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{task_id}/resume")
+def resume_task(task_id: int, req: ResumeReq):
+    """恢复会话：插话需求写入队列，前端跳回任务页并预填目标。"""
+    t = db.get_task(task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    import agents as _agents
+    if req.requirement.strip():
+        _agents.add_interrupt_request(req.requirement.strip())
+    target = req.target.strip() or t.get("target", "")
+    return {"ok": True, "target": target}
+
+
+# ---------- 报告中心 ----------
+@app.get("/api/reports")
+def list_reports():
+    reports_dir = PROJECT_ROOT / "reports"
+    if not reports_dir.exists():
+        return []
+    files = sorted(
+        [f for f in reports_dir.iterdir() if f.is_file() and f.suffix.lower() in (".md", ".html")],
+        key=lambda f: f.stat().st_mtime, reverse=True,
+    )
+    groups: dict[str, list] = {}
+    for f in files:
+        stem = f.stem
+        parts = stem.split("_")
+        group_key = "_".join(parts[:3]) if len(parts) >= 3 else stem
+        groups.setdefault(group_key, []).append(f)
+
+    out = []
+    for gkey, gfiles in groups.items():
+        mtime = datetime.fromtimestamp(gfiles[0].stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        parts = gkey.split("_")
+        target = "_".join(parts[3:]) if len(parts) > 3 else ""
+        md_file = next((f for f in gfiles if f.suffix == ".md"), None)
+        html_file = next((f for f in gfiles if f.suffix == ".html"), None)
+        out.append({
+            "group": gkey,
+            "target": target,
+            "time": mtime,
+            "files": [
+                {"name": f.name, "type": f.suffix.lstrip("."), "size": f.stat().st_size}
+                for f in gfiles
+            ],
+            "md": md_file.name if md_file else None,
+            "html": html_file.name if html_file else None,
+        })
+    return out
+
+
+@app.delete("/api/reports")
+def delete_reports(req: ReportsDeleteReq):
+    """按文件名删除报告（同一任务组的 md/html 一起删）。"""
+    reports_dir = PROJECT_ROOT / "reports"
+    deleted = []
+    for name in req.names:
+        # 防路径穿越
+        if "/" in name or "\\" in name or ".." in name:
+            continue
+        p = reports_dir / name
+        try:
+            if p.exists() and p.is_file():
+                os.remove(p)
+                deleted.append(name)
+        except Exception:
+            pass
+    return {"deleted": deleted}
+
+
+@app.get("/api/reports/file")
+def get_report_file(name: str, download: int = 0):
+    """查看/下载报告文件（仅限 reports 目录内）。
+    download=0 时 Content-Disposition: inline（iframe 预览用），1 时 attachment（下载用）。"""
+    if "/" in name or "\\" in name or ".." in name:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    p = PROJECT_ROOT / "reports" / name
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    media_type = "text/html; charset=utf-8" if p.suffix.lower() == ".html" else "text/markdown; charset=utf-8"
+    return FileResponse(
+        str(p),
+        media_type=media_type,
+        filename=p.name,
+        content_disposition_type="attachment" if download else "inline",
+    )
+
+
+def _md_to_text(md: str) -> str:
+    """Markdown 转纯文本（报告 TXT 导出用，点击导出时才生成）。"""
+    lines = []
+    for line in md.splitlines():
+        s = line.rstrip()
+        s = re.sub(r"^#{1,6}\s+", "", s)   # 标题
+        s = re.sub(r"^>\s?", "", s)        # 引用
+        if re.match(r"^\s*\|", s):         # 表格 → 制表符分隔
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
+                continue                    # 跳过分隔行
+            s = "\t".join(cells)
+        else:
+            s = re.sub(r"[*_`~]", "", s)   # 行内标记
+        lines.append(s)
+    return "\n".join(lines)
+
+
+def _find_print_browser() -> str | None:
+    """查找可用的无头浏览器（Edge/Chrome），用于 HTML 转 PDF。"""
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+@app.get("/api/reports/export")
+def export_report(name: str, format: str = "txt"):
+    """报告导出（选择下载时才生成）：
+    - txt: 从 Markdown 转纯文本
+    - pdf: 用无头浏览器（Edge/Chrome）把 HTML 报告直接渲染为 PDF 文件
+    """
+    if "/" in name or "\\" in name or ".." in name:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    p = PROJECT_ROOT / "reports" / name
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    if format == "txt":
+        if p.suffix.lower() != ".md":
+            raise HTTPException(status_code=400, detail="TXT 导出需选择 Markdown 报告")
+        plain = _md_to_text(p.read_text(encoding="utf-8", errors="ignore"))
+        out_name = p.stem + ".txt"
+        return Response(
+            content=plain,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+        )
+
+    if format == "pdf":
+        # 需要 HTML 源文件（若选的是 md，找同名 html）
+        html_file = p if p.suffix.lower() == ".html" else p.with_suffix(".html")
+        if not html_file.exists():
+            raise HTTPException(status_code=400, detail="未找到对应的 HTML 报告，无法导出 PDF")
+        browser = _find_print_browser()
+        if not browser:
+            raise HTTPException(
+                status_code=400,
+                detail="未找到 Edge/Chrome 浏览器，无法生成 PDF；请安装浏览器或使用打印功能",
+            )
+        import tempfile
+        out_fd, out_path = tempfile.mkstemp(suffix=".pdf")
+        os.close(out_fd)
+        try:
+            proc = subprocess.run(
+                [
+                    browser,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-pdf-header-footer",
+                    f"--print-to-pdf={out_path}",
+                    str(html_file.resolve()),
+                ],
+                capture_output=True,
+                timeout=90,
+            )
+            if proc.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+                raise RuntimeError(f"PDF 生成失败: {proc.stderr.decode('utf-8', errors='replace')[:200]}")
+            return FileResponse(
+                out_path,
+                media_type="application/pdf",
+                filename=html_file.stem + ".pdf",
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=500, detail="PDF 生成超时")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    raise HTTPException(status_code=400, detail=f"不支持的格式: {format}")
+
+
+# ---------- 漏洞库对接（神龙 CVE 情报 + 阿里云 AVD 链接） ----------
+def _fetch_cve_detail(cve: str) -> dict | None:
+    """查询神龙漏洞库，返回漏洞详情；失败/未找到返回 None。"""
+    import json as _json
+    import urllib.request as _ur
+    try:
+        req = _ur.Request(
+            f"https://cve.imfht.com/api/cve/{cve}",
+            headers={"User-Agent": "Mozilla/5.0 AutoPT"},
+        )
+        with _ur.urlopen(req, timeout=12) as resp:
+            data = _json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    d = data.get("data") or {}
+    if not data.get("succeed") or not d:
+        return None
+    cwe = " ".join(x for x in [d.get("cwe_id"), d.get("cwe_cn")] if x)
+    return {
+        "cve": d.get("cve_id") or cve,
+        "title": d.get("title"),
+        "desc": d.get("desc"),
+        "cvss_vector": d.get("cvss_vector"),
+        "cwe": cwe,
+        "published_at": d.get("published_at"),
+        "shenlong_url": f"https://cve.imfht.com/cve/{cve}",
+        "avd_url": f"https://avd.aliyun.com/detail?id=AVD-{cve.replace('CVE-', '')}",
+    }
+
+
+def _enrich_report_with_cve(md_path, html_path):
+    """报告生成后自动补充漏洞情报附录（神龙漏洞库）。
+
+    扫描报告中的 CVE 编号 → 查询详情 → 在 MD 追加"漏洞情报附录"章节，
+    并在 HTML 报告的 </main> 前插入对应 section。
+    网络失败/无记录时静默跳过，不影响报告本身。
+    """
+    try:
+        if not md_path or not os.path.exists(md_path):
+            return
+        md_text = open(md_path, encoding="utf-8", errors="ignore").read()
+        cves = []
+        for m in re.finditer(r"\bCVE-\d{4}-\d{4,7}\b", md_text, re.I):
+            cve = m.group(0).upper()
+            if cve not in cves:
+                cves.append(cve)
+        if not cves:
+            return
+        details = []
+        for cve in cves:
+            try:
+                d = _fetch_cve_detail(cve)
+                if d:
+                    details.append(d)
+            except Exception:
+                continue
+        if not details:
+            return
+        # MD 附录
+        md_lines = ["", "## 七、漏洞情报附录", ""]
+        for d in details:
+            md_lines.append(f"### {d['cve']} - {d['title'] or '未知漏洞'}")
+            if d.get("cvss_vector"):
+                md_lines.append(f"- **CVSS**: {d['cvss_vector']}")
+            if d.get("cwe"):
+                md_lines.append(f"- **类型**: {d['cwe']}")
+            if d.get("published_at"):
+                md_lines.append(f"- **发布时间**: {d['published_at']}")
+            if d.get("desc"):
+                md_lines.append(f"- **描述**: {d['desc'][:400]}")
+            md_lines.append(f"- **参考**: [阿里云 AVD]({d['avd_url']}) | [神龙漏洞库]({d['shenlong_url']})")
+            md_lines.append("")
+        with open(md_path, "a", encoding="utf-8") as f:
+            f.write("\n".join(md_lines))
+        # HTML 附录（插入 </main> 前）
+        if html_path and os.path.exists(html_path):
+            html_text = open(html_path, encoding="utf-8", errors="ignore").read()
+            if "</main>" in html_text:
+                sec = ['<section>', '<h2 id="sec-5">漏洞情报附录</h2>']
+                for d in details:
+                    sec.append(f'<h3>{d["cve"]} - {d["title"] or "未知漏洞"}</h3>')
+                    sec.append(
+                        f'<p><b>CVSS:</b> {d.get("cvss_vector") or "N/A"} · '
+                        f'<b>类型:</b> {d.get("cwe") or "N/A"} · '
+                        f'<b>发布时间:</b> {d.get("published_at") or "N/A"}</p>'
+                    )
+                    if d.get("desc"):
+                        sec.append(f'<p>{d["desc"][:400]}</p>')
+                    sec.append(
+                        f'<p><a href="{d["avd_url"]}" target="_blank">阿里云 AVD ↗</a> · '
+                        f'<a href="{d["shenlong_url"]}" target="_blank">神龙漏洞库 ↗</a></p>'
+                    )
+                sec.append("</section>")
+                html_text = html_text.replace("</main>", "\n".join(sec) + "\n</main>", 1)
+                open(html_path, "w", encoding="utf-8").write(html_text)
+    except Exception:
+        pass
+
+
+@app.get("/api/vuln/{cve}")
+def vuln_lookup(cve: str):
+    """按 CVE 编号查询漏洞详情（神龙漏洞库 API，附加阿里云 AVD 链接）。"""
+    cve = cve.strip().upper()
+    if not re.match(r"^CVE-\d{4}-\d{4,7}$", cve):
+        raise HTTPException(status_code=400, detail="CVE 编号格式不正确")
+    d = _fetch_cve_detail(cve)
+    if not d:
+        raise HTTPException(status_code=404, detail="未找到该 CVE 记录或查询失败")
+    return d
+
+
+# ---------- 设置（.env 编辑） ----------
+def _read_env() -> dict:
+    env_data = {}
+    env_path = PROJECT_ROOT / ".env"
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                env_data[k.strip()] = v.strip()
+    return env_data
+
+
+@app.get("/api/settings/env")
+def get_env():
+    return _read_env()
+
+
+@app.post("/api/settings/env")
+def save_env(req: EnvSaveReq):
+    env_path = PROJECT_ROOT / ".env"
+    lines = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    for key, val in (req.updates or {}).items():
+        key = str(key).strip()
+        if not key:
+            continue
+        found = False
+        for i, line in enumerate(lines):
+            if line.strip().startswith(f"{key}="):
+                lines[i] = f"{key}={val}"
+                found = True
+                break
+        if not found:
+            lines.append(f"{key}={val}")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"ok": True, "saved": list((req.updates or {}).keys())}
+
+
+# ---------- Agent 管理 ----------
+@app.get("/api/agents")
+def list_agents():
+    return agent_manager.agent_manager.list_agents()
+
+
+@app.post("/api/agents")
+def create_agent(req: AgentCreateReq):
+    try:
+        agent_manager.agent_manager.create_agent(
+            req.key.strip(), req.role.strip(), req.goal, req.backstory,
+            tools=req.tools, enabled=req.enabled,
+        )
+        return {"ok": True}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.put("/api/agents/{key}")
+def update_agent(key: str, req: AgentUpdateReq):
+    fields = {}
+    if req.role is not None:
+        fields["role"] = req.role
+    if req.goal is not None:
+        fields["goal"] = req.goal
+    if req.backstory is not None:
+        fields["backstory"] = req.backstory
+    if req.tools is not None:
+        fields["tools"] = req.tools
+    if req.enabled is not None:
+        fields["enabled"] = req.enabled
+    try:
+        agent_manager.agent_manager.update_agent(key, **fields)
+        return {"ok": True}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/agents/{key}")
+def delete_agent(key: str):
+    try:
+        agent_manager.agent_manager.delete_agent(key)
+        return {"ok": True}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/agents/{key}/toggle")
+def toggle_agent(key: str):
+    ag = agent_manager.agent_manager.get_agent(key)
+    if not ag:
+        raise HTTPException(status_code=404, detail="角色不存在")
+    agent_manager.agent_manager.set_enabled(key, not ag["enabled"])
+    return {"ok": True, "enabled": not ag["enabled"]}
+
+
+@app.get("/api/agents/template")
+def export_agents_template():
+    data = {"agents": agent_manager.agent_manager.list_agents()}
+    return JSONResponse(data)
+
+
+@app.post("/api/agents/import")
+async def import_agents_template(file: UploadFile = File(...)):
+    try:
+        content = (await file.read()).decode("utf-8")
+        data = __import__("json").loads(content)
+        agents_list = data.get("agents", [])
+        imported = 0
+        for a in agents_list:
+            try:
+                agent_manager.agent_manager.create_agent(
+                    a["key"], a.get("role", ""), a.get("goal", ""), a.get("backstory", ""),
+                    tools=a.get("tools", []), enabled=a.get("enabled", True),
+                )
+                imported += 1
+            except ValueError:
+                pass
+        return {"ok": True, "imported": imported}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"导入失败: {e}")
+
+
+# ---------- Skill 管理 ----------
+@app.get("/api/skills")
+def list_skills():
+    return skill_manager.skill_manager.list_skills()
+
+
+@app.post("/api/skills")
+async def create_skill(
+    name: str = Form(...),
+    title: str = Form(""),
+    description: str = Form(""),
+    content: str = Form(""),
+    enabled: bool = Form(True),
+    files: list[UploadFile] = File(default=[]),
+):
+    """创建 Skill（Claude 公开目录格式），files 为可选脚本附件。"""
+    script_files = []
+    for f in files or []:
+        if f.filename:
+            data = await f.read()
+            script_files.append((f.filename, data))
+    try:
+        skill_manager.skill_manager.create_skill(
+            name.strip(), title, description, content,
+            enabled=enabled, script_files=script_files or None,
+        )
+        return {"ok": True, "scripts": len(script_files)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/skills/scan")
+def scan_skills():
+    """重新扫描 skills/ 目录（新放置的 SKILL.md 立即生效，无需重启）。"""
+    skill_manager.skill_manager.scan_skills_dir()
+    return {"ok": True}
+
+
+@app.delete("/api/skills/{name}")
+def delete_skill(name: str):
+    skill_manager.skill_manager.delete_skill(name)
+    return {"ok": True}
+
+
+@app.post("/api/skills/{name}/toggle")
+def toggle_skill(name: str):
+    s = skill_manager.skill_manager.get_skill(name)
+    if not s:
+        raise HTTPException(status_code=404, detail="Skill 不存在")
+    skill_manager.skill_manager.set_enabled(name, not s["enabled"])
+    return {"ok": True, "enabled": not s["enabled"]}
+
+
+@app.get("/api/skills/export")
+def export_skills(name: str | None = None):
+    """导出 Skill 为 zip（SKILL.md + scripts/）。name 为空导出全部。"""
+    import io
+    import zipfile
+
+    mgr = skill_manager.skill_manager
+    if name:
+        s = mgr.get_skill(name)
+        if not s:
+            raise HTTPException(status_code=404, detail="Skill 不存在")
+        skills = [s]
+        fname = f"autopt_skill_{name}.zip"
+    else:
+        skills = mgr.list_skills()
+        fname = f"autopt_skills_all_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    if not skills:
+        raise HTTPException(status_code=400, detail="没有可导出的 Skill")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for s in skills:
+            base = f"{s['name']}/"
+            md_text = mgr._skill_md_text(
+                s["name"], s.get("title") or "", s.get("description") or "", s.get("content") or ""
+            )
+            zf.writestr(base + "SKILL.md", md_text)
+            for rel in s.get("scripts") or []:
+                src = (skill_manager.SKILLS_DIR / s["name"] / rel).resolve()
+                if src.is_file() and str(src).startswith(str(skill_manager.SKILLS_DIR.resolve())):
+                    zf.write(str(src), f"{base}{rel}")
+
+    buf.seek(0)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+# ---------- RAG 知识库 ----------
+@app.get("/api/rag/status")
+def rag_status():
+    return rag_store.rag_store.embedding_status()
+
+
+@app.get("/api/rag/entries")
+def rag_entries(category: str | None = None):
+    return rag_store.rag_store.list_entries(category)
+
+
+@app.delete("/api/rag/entries/{entry_id}")
+def rag_delete_entry(entry_id: int):
+    rag_store.rag_store.delete_entry(entry_id)
+    return {"ok": True}
+
+
+@app.post("/api/rag/entries")
+def rag_add_entry(req: RagEntryReq):
+    if not req.title.strip() or not req.content.strip():
+        raise HTTPException(status_code=400, detail="标题和内容不能为空")
+    rag_store.rag_store.add_entry_with_embedding(
+        req.title.strip(), req.content.strip(), category=req.category
+    )
+    return {"ok": True}
+
+
+@app.post("/api/rag/collect")
+def rag_collect(req: RagCollectReq):
+    """从历史会话选择任务，自动收录完整上下文到 RAG。"""
+    tid = req.task_id
+    task_title = req.task_title or "任务"
+    msgs = db.list_messages(tid)
+    content_parts = []
+    for m in msgs:
+        # assistant: 每轮策略/需求/命令/结果；tool: 工具输出；
+        # trace: 流式思考/回复（思考过程，RAG 经验学习的重要素材）
+        if m["role"] in ("assistant", "tool", "trace") and m["content"].strip():
+            content_parts.append(m["content"].strip())
+
+    # 合并 mission.log 完整证据链（最近 8000 字符）
+    log_parts = []
+    try:
+        log_path = config.LOG_FILE_PATH
+        if os.path.exists(log_path):
+            log_text = open(log_path, encoding="utf-8", errors="ignore").read()
+            if log_text.strip():
+                log_parts.append(log_text[-8000:])
+    except Exception:
+        pass
+
+    if not content_parts and not log_parts:
+        raise HTTPException(status_code=400, detail="该任务没有可收录的内容")
+
+    content = "\n\n=== 任务轮次 ===\n".join(content_parts)
+    if log_parts:
+        content += "\n\n=== 命令执行证据链 ===\n" + log_parts[0]
+
+    # 自动分类
+    cat = "general"
+    joined = content.lower()
+    if "cve-" in joined or "漏洞" in joined or "vuln" in joined:
+        cat = "vuln"
+    elif "nmap" in joined or "dirsearch" in joined or "curl" in joined or "扫描" in joined or "sqlmap" in joined:
+        cat = "tool"
+    elif "策略" in joined or "战术" in joined or "下一步" in joined:
+        cat = "strategy"
+
+    # 同一任务重复收录时先清理旧条目
+    rag_store.rag_store.delete_by_source_task(tid)
+    rag_store.rag_store.add_entry_with_embedding(
+        title=f"任务收录: {task_title}",
+        content=content,
+        category=cat,
+        source_task_id=tid,
+        source_task_title=task_title,
+    )
+    return {"ok": True, "chars": len(content), "category": cat}
+
+
+@app.post("/api/rag/rebuild")
+def rag_rebuild():
+    n, msg = rag_store.rag_store.rebuild_all_vectors()
+    if n:
+        return {"ok": True, "count": n, "message": msg}
+    return {"ok": False, "count": 0, "message": msg}
+
+
+@app.post("/api/rag/search")
+def rag_search(req: RagSearchReq):
+    if not req.query.strip():
+        raise HTTPException(status_code=400, detail="查询关键词不能为空")
+    return rag_store.rag_store.search(req.query, limit=req.limit, category=req.category)
+
+
+@app.get("/api/rag/export")
+def rag_export():
+    data = rag_store.rag_store.export_to_json()
+    fname = f"autopt_rag_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    tmp = PROJECT_ROOT / "data" / fname
+    tmp.write_text(data, encoding="utf-8")
+    return FileResponse(str(tmp), media_type="application/json", filename=fname)
+
+
+@app.post("/api/rag/import")
+async def rag_import(file: UploadFile = File(...)):
+    try:
+        content = (await file.read()).decode("utf-8")
+        n, msg = rag_store.rag_store.import_from_json(content, recompute_embedding=True)
+        if n:
+            return {"ok": True, "imported": n, "message": msg}
+        return {"ok": False, "imported": 0, "message": msg}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"导入失败: {e}")
+
+
+# ============================================================
+# Vue SPA 托管（web/dist 构建产物）
+# ============================================================
+DIST_DIR = PROJECT_ROOT / "web" / "dist"
+
+if DIST_DIR.exists():
+    app.mount("/assets", StaticFiles(directory=str(DIST_DIR / "assets")), name="assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def spa(full_path: str):
+    if DIST_DIR.exists():
+        candidate = (DIST_DIR / full_path).resolve()
+        # 仅允许 dist 目录内的真实文件
+        if full_path and candidate.is_file() and str(candidate).startswith(str(DIST_DIR.resolve())):
+            return FileResponse(str(candidate))
+        index = DIST_DIR / "index.html"
+        if index.exists():
+            return FileResponse(str(index))
+    return JSONResponse({"detail": "前端未构建: 请在 web 目录执行 npm install && npm run build"}, status_code=200)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    print("=" * 60)
+    print("  AutoPT Web Server (FastAPI + Vue)")
+    print("  http://localhost:8080")
+    print("=" * 60)
+    uvicorn.run(app, host="127.0.0.1", port=8080, log_level="info")

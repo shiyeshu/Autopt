@@ -42,12 +42,21 @@ DATABASE_PATH = DATA_DIR / "agents.db"
 AGENTS_YAML_PATH = PROJECT_ROOT / "config" / "agents.yaml"
 
 # 内置角色默认工具（从 agents.py 各节点 bind_tools 定义推断 + 内置网络工具）
-# 含 http_get/http_post/dns_lookup 等内置工具，新环境自动生效
+# 三层分工原则：
+#   - 策略官(纯分析): 只读日志做分析，不进行任何实际操作 → 仅 file_read_tool
+#   - 操作员(工具选择/构造命令): 工具目录清单 + HTTP GET 快速验证
+#   - 执行引擎(实际操作/执行): execution_tool + 网络动作工具(http_post/dns/port/whois)；
+#     所有内置工具调用均已统一写入 mission.log 证据链（见 agents._log_tool_evidence），
+#     不会出现"无日志空转"
+#   - 报告员: 读写报告文件
 BUILTIN_TOOLS = {
-    "strategist": ["file_read_tool", "http_get_tool", "dns_lookup_tool"],
+    "strategist": ["file_read_tool"],
     "deputy": [],
-    "operator": ["list_custom_tool", "http_get_tool"],
-    "auditor": ["execution_tool", "http_get_tool", "http_post_tool", "dns_lookup_tool"],
+    "operator": ["list_custom_tool", "http_get_tool", "http_post_tool"],
+    "auditor": [
+        "execution_tool", "http_post_tool", "dns_lookup_tool",
+        "port_probe_tool", "whois_lookup_tool",
+    ],
     "reporter": ["file_read_tool", "file_write_tool"],
     "html_reporter": ["file_read_tool", "file_write_tool"],
 }
