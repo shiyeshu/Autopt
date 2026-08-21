@@ -66,7 +66,7 @@
         <div class="block-title">从历史会话收录（推荐）</div>
       </template>
       <el-empty v-if="!taskLoading && tasks.length === 0" description="暂无历史任务，请先执行任务" :image-size="60" />
-      <el-table :data="tasks" v-loading="taskLoading" size="small">
+      <el-table :data="pagedTasks" v-loading="taskLoading" size="small">
         <el-table-column prop="title" label="任务" min-width="200" show-overflow-tooltip />
         <el-table-column prop="target" label="目标" min-width="160" show-overflow-tooltip>
           <template #default="{ row }">
@@ -100,6 +100,17 @@
           </template>
         </el-table-column>
       </el-table>
+      <div v-if="tasks.length > pageSize" class="task-pager">
+        <el-pagination
+          layout="prev, pager, next, sizes, total"
+          :total="tasks.length"
+          v-model:current-page="taskPage"
+          v-model:page-size="pageSize"
+          :page-sizes="[10, 20, 50]"
+          background
+          small
+        />
+      </div>
     </el-card>
 
     <div class="two-col">
@@ -211,7 +222,7 @@
 </template>
 
 <script setup>
-import { ref, onActivated } from 'vue'
+import { ref, computed, onActivated } from 'vue'
 import { ragApi, taskApi } from '../api'
 
 const categories = ['strategy', 'tool', 'vuln', 'target', 'lesson', 'general']
@@ -221,6 +232,14 @@ const rebuilding = ref(false)
 
 const tasks = ref([])
 const taskLoading = ref(false)
+const taskPage = ref(1)
+const pageSize = ref(10)
+
+// 前端分页：任务量级不大，全量加载后切片展示
+const pagedTasks = computed(() => {
+  const start = (taskPage.value - 1) * pageSize.value
+  return tasks.value.slice(start, start + pageSize.value)
+})
 
 const manual = ref({ title: '', category: 'strategy', content: '' })
 
@@ -268,6 +287,9 @@ async function loadTasks() {
   try {
     const res = await taskApi.list()
     tasks.value = res.data
+    // 删除/刷新后修正页码（防止停留在空页）
+    const maxPage = Math.max(1, Math.ceil(tasks.value.length / pageSize.value))
+    if (taskPage.value > maxPage) taskPage.value = maxPage
   } finally {
     taskLoading.value = false
   }
@@ -462,6 +484,12 @@ onActivated(async () => {
 }
 .op-btns .el-button {
   padding: 0 6px;
+}
+
+.task-pager {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
 }
 
 .block-title {

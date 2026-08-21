@@ -57,7 +57,10 @@ BUILTIN_TOOLS = {
         "execution_tool", "http_post_tool", "dns_lookup_tool",
         "port_probe_tool", "whois_lookup_tool",
     ],
-    "reporter": ["file_read_tool", "file_write_tool"],
+    "inspector": ["file_read_tool"],
+    "compressor": [],
+    "report_assistant": ["file_read_tool"],
+    "consultant": ["file_read_tool"],
     "html_reporter": ["file_read_tool", "file_write_tool"],
 }
 
@@ -215,8 +218,11 @@ class AgentManager:
 
     def _import_builtins_if_empty(self):
         """agents 表为空时，从 config/agents.yaml 导入内置角色（is_builtin=1）。
-        非空时也会把内置角色的 tools 同步为 BUILTIN_TOOLS（保留用户改的
-        role/goal/backstory，仅确保内置工具接入）。"""
+        非空时也会：
+        - 同步内置角色的 tools（新内置工具接入已有环境）；
+        - 把 YAML 中新增的内置角色（如 inspector）补入已有环境（保留用户自定义角色）；
+        - 清理已从代码中移除的内置角色（如 reporter）——不再出现在 BUILTIN_TOOLS/YAML 的
+          内置角色会被删除，避免残留显示。"""
         with self._lock:
             conn = self._connect()
             try:
@@ -229,6 +235,44 @@ class AgentManager:
                         conn.execute(
                             "UPDATE agents SET tools=?, updated_at=? WHERE key=? AND is_builtin=1",
                             (_dumps_tools(tools), now, k),
+                        )
+                    # 清理已移除的内置角色（is_builtin=1 且不在 BUILTIN_TOOLS/YAML 中）
+                    cfg = self._load_yaml_config()
+                    valid_keys = set(BUILTIN_TOOLS.keys()) | set(cfg.keys())
+                    rows = conn.execute(
+                        "SELECT key FROM agents WHERE is_builtin=1"
+                    ).fetchall()
+                    for row in rows:
+                        k = _normalize_key(row["key"])
+                        if k not in valid_keys:
+                            conn.execute("DELETE FROM agents WHERE key=?", (k,))
+                    # 补入 YAML 中新增的内置角色（如 inspector），不覆盖已存在角色
+                    for key, data in cfg.items():
+                        k = _normalize_key(key)
+                        row = conn.execute(
+                            "SELECT 1 FROM agents WHERE key=?", (k,)
+                        ).fetchone()
+                        if row:
+                            continue
+                        role = str(data.get("role") or k)
+                        if not role.strip():
+                            role = k
+                        conn.execute(
+                            """
+                            INSERT INTO agents
+                                (key, role, goal, backstory, tools,
+                                 enabled, is_builtin, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?)
+                            """,
+                            (
+                                k,
+                                role,
+                                data.get("goal"),
+                                data.get("backstory"),
+                                _dumps_tools(BUILTIN_TOOLS.get(k, [])),
+                                now,
+                                now,
+                            ),
                         )
                     conn.commit()
                     return

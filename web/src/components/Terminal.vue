@@ -18,6 +18,11 @@
             ></span>
             <span v-if="row.typing" class="typewriter-caret"></span>
           </template>
+          <template v-else-if="row.role === 'thought'">
+            <span class="term-prefix" :style="{ color: rowColor('thought') }">[THOUGHT]</span>
+            <span class="term-content" :style="contentStyle('thought')">{{ row.text }}</span>
+            <span v-if="row.typing" class="typewriter-caret"></span>
+          </template>
           <template v-else>
             <span v-if="row.prefix" class="term-prefix" :style="{ color: rowColor(row.role) }">
               {{ row.prefix }}
@@ -72,6 +77,7 @@ const rows = ref([])
 const streamError = ref('')
 const atBottom = ref(true)
 const currentReply = ref(null)
+const currentThought = ref(null)
 let idSeq = 0
 
 function rowColor(role) {
@@ -106,6 +112,7 @@ function trimRows() {
   while (rows.value.length > props.maxRows) {
     const oldest = rows.value.shift()
     if (currentReply.value === oldest) currentReply.value = null
+    if (currentThought.value === oldest) currentThought.value = null
   }
 }
 
@@ -114,7 +121,49 @@ function pushLine(line) {
   const parsed = parseLine(line)
   if (!parsed) return
 
+  // THOUGHT 组装（与 REPLY 相同：连续流式分段拼成一条）
+  if (parsed.prefix === '[THOUGHT]') {
+    // 若正在组装 REPLY，先关闭它
+    if (currentReply.value) {
+      currentReply.value.typing = false
+      currentReply.value = null
+    }
+    let piece = decodeLineBreaks(parsed.content)
+    piece = stripMdHeadings(piece)
+    if (!piece) return
+
+    const cur = currentThought.value
+    if (cur) {
+      const prev = cur.text
+      if (prev.endsWith('\n') || piece.startsWith('\n')) {
+        cur.text = prev + piece
+      } else {
+        cur.text = prev ? prev + ' ' + piece : piece
+      }
+      cur.typing = true
+      scheduleScroll()
+      return
+    }
+    const row = {
+      id: ++idSeq,
+      prefix: '[THOUGHT]',
+      role: 'thought',
+      text: piece,
+      typing: true,
+    }
+    rows.value.push(row)
+    currentThought.value = row
+    trimRows()
+    scheduleScroll()
+    return
+  }
+
   if (parsed.prefix === '[REPLY]') {
+    // 若正在组装 THOUGHT，先关闭它
+    if (currentThought.value) {
+      currentThought.value.typing = false
+      currentThought.value = null
+    }
     // 解码换行标记 + 剥离前缀与标题语法（打字机式追加）
     let piece = stripReplyPrefix(parsed.content)
     piece = decodeLineBreaks(piece)
@@ -149,10 +198,14 @@ function pushLine(line) {
     return
   }
 
-  // 非 REPLY 行：关闭当前 REPLY 组装
+  // 非 THOUGHT/REPLY 行：关闭当前组装
   if (currentReply.value) {
     currentReply.value.typing = false
     currentReply.value = null
+  }
+  if (currentThought.value) {
+    currentThought.value.typing = false
+    currentThought.value = null
   }
   const content = decodeLineBreaks(parsed.content)
   rows.value.push({
@@ -183,7 +236,11 @@ async function scheduleScroll() {
     scrollRaf = null
     await nextTick()
     const el = scrollRef.value
-    if (el && atBottom.value) {
+    if (!el) return
+    // 在 RAF 回调时重新计算是否在底部（避免"用户上滚时被强制拉回"）
+    const atBottomNow =
+      el.scrollTop + el.clientHeight >= el.scrollHeight - 4
+    if (atBottomNow) {
       el.scrollTop = el.scrollHeight
     }
   })
@@ -193,6 +250,7 @@ async function scheduleScroll() {
 function clear() {
   rows.value = []
   currentReply.value = null
+  currentThought.value = null
   atBottom.value = true
 }
 

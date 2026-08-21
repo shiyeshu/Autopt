@@ -50,3 +50,6 @@ web/.npm-cache/
 .npm-cache/
 # runtime logs
 logs/
+
+# env backups
+.env.bak_*

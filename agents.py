@@ -1,5 +1,6 @@
 import os
 import sys
+import re
 import json
 import time
 import threading
@@ -27,7 +28,7 @@ if env_path.exists():
 
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from tools.system_tools import file_read_tool, file_write_tool
+from tools.system_tools import file_read_tool, file_write_tool, get_skill_content_tool
 from tools.custom_tools import execution_tool, list_custom_tool
 
 # 模块7: Agent 配置优先从 agent_manager 读取（用户可增删改查角色）；
@@ -92,9 +93,15 @@ def _get_skill_manager():
     return _skill_manager
 
 
-def build_context_injections(target: str = "", mission_history: str = "") -> str:
+def build_context_injections(target: str = "", mission_history: str = "", skill_mode: str = "index") -> str:
     """构建注入 system prompt 的上下文（RAG 知识 + 激活的 Skill）。
-    返回格式化文本；无可用内容返回空串。"""
+
+    skill_mode:
+      - "index": 只注入 skill 名称+简介索引（指挥官/副官常驻，省 token）
+      - "full":  注入全部激活 skill 完整正文（operator 需要构造命令）
+      - "none":  不注入 skill（auditor/inspector/html_reporter 不需要）
+    返回格式化文本；无可用内容返回空串。
+    """
     parts = []
     try:
         rag_prompt = _get_rag_store().build_rag_prompt(
@@ -105,7 +112,12 @@ def build_context_injections(target: str = "", mission_history: str = "") -> str
     except Exception:
         pass
     try:
-        skills = _get_skill_manager().get_active_skills_content()
+        if skill_mode == "full":
+            skills = _get_skill_manager().get_active_skills_content()
+        elif skill_mode == "index":
+            skills = _get_skill_manager().get_skill_index()
+        else:
+            skills = ""
         if skills:
             parts.append(skills)
     except Exception:
@@ -163,12 +175,15 @@ ROLE_NAME_MAP = {
     "DEPUTY": "副指挥官",
     "OPERATOR": "战术执行专家",
     "AUDITOR": "执行引擎",
-    "REPORTER": "日志摘要专家",
+    "INSPECTOR": "验证与进度官",
+    "COMPRESSOR": "会话压缩专家",
+    "REPORT_ASSISTANT": "专项报告助手",
+    "CONSULTANT": "任务咨询顾问",
     "HTML_REPORTER": "高级渗透测试报告分析师",
 }
 
 
-COT_INSTRUCTION = "If you decide to call a tool, generate the tool call immediately after the thought."
+COT_INSTRUCTION = "如果你决定调用工具，请在思考之后立即生成工具调用。\n【重要】请全程使用中文思考与输出。"
 
 
 def read_mission_log(max_chars: int = 20000) -> str:
@@ -188,8 +203,130 @@ def read_mission_log(max_chars: int = 20000) -> str:
         return f"[读取 mission.log 失败: {str(e)}]"
 
 
+def load_user_requirements() -> str:
+    """从任务持久化读取用户需求（插话/继续统一来源，strategist 与报告节点使用）。"""
+    try:
+        task_id = get_task_id()
+        if not task_id:
+            return ""
+        import database as _db
+        reqs = _db.get_task_requirements(task_id) or ""
+        return reqs.strip()
+    except Exception:
+        return ""
+
+
 def get_role_display_name(role_name: str) -> str:
     return ROLE_NAME_MAP.get(role_name, role_name)
+
+
+def summarize_history(history_text: str) -> str:
+    """LLM 会话压缩：把早期轮次完整记录压缩为保留重点的要点摘要。
+
+    使用 compressor 角色；失败时返回空串（调用方保留原文，安全兜底）。
+    """
+    history_text = (history_text or "").strip()
+    if not history_text:
+        return ""
+    try:
+        cfg = agents_config.get("compressor") or {}
+        llm = create_llm("COMPRESSOR", temperature=0.1)
+        sys_prompt = (
+            f"Role: {cfg.get('role', '会话压缩专家')}\n"
+            f"Goal: {cfg.get('goal', '压缩历史保留重点')}\n"
+            f"Backstory: {cfg.get('backstory', '')}\n"
+            + "只输出压缩后的摘要文本，不输出解释，不使用 Markdown 标题。"
+        )
+        user_text = (
+            "请把以下多轮完整任务记录压缩为保留重点的要点摘要：\n\n"
+            "【压缩规则】\n"
+            "- 每轮保留：已确认事实与发现、关键命令与结果要点、重要资产/指纹/漏洞、进度状态\n"
+            "- 删除冗余过程性描述；不得编造记录中不存在的内容\n"
+            "- 每轮一段，格式: [Round N 摘要] 要点...\n\n"
+            "=== 待压缩记录开始 ===\n"
+            f"{history_text}\n"
+            "=== 待压缩记录结束 ==="
+        )
+        resp = llm.invoke(
+            [SystemMessage(content=sys_prompt), HumanMessage(content=user_text)]
+        )
+        text = getattr(resp, "content", "") or ""
+        text = str(text).strip()
+        if not text:
+            write_ui_log("[WARN] ⚠️ 会话压缩返回为空，保留原文")
+        return text
+    except Exception as e:
+        write_ui_log(f"[WARN] ⚠️ 会话压缩失败，保留原文: {str(e)[:120]}")
+        return ""
+
+
+def generate_special_report(context_text: str, scene_name: str, scene_desc: str,
+                            scene_prompt: str, extra_notes: str = "") -> str:
+    """专项报告助手：基于任务上下文 + 场景倾向，用 LLM 生成 Markdown 专项报告。
+
+    独立功能角色（report_assistant），不在任务 loop 中。
+    """
+    try:
+        cfg = agents_config.get("report_assistant") or {}
+        llm = create_llm("REPORT_ASSISTANT", temperature=0.2)
+        sys_prompt = (
+            f"Role: {cfg.get('role', '专项报告助手')}\n"
+            f"Goal: {cfg.get('goal', '生成专项报告')}\n"
+            f"Backstory: {cfg.get('backstory', '')}\n"
+            "只输出 Markdown 报告正文，不输出解释性前言。"
+        )
+        scene_block = (
+            f"【报告倾向场景】\n场景名称: {scene_name}\n"
+            f"场景描述: {scene_desc or '（无）'}\n"
+            f"场景倾向: {scene_prompt or '（无，按通用渗透测试报告标准）'}\n"
+        )
+        notes_block = f"\n【用户补充说明】\n{extra_notes}\n" if (extra_notes or "").strip() else ""
+        user_text = (
+            "请基于以下任务上下文，结合场景倾向，生成一份专项 Markdown 报告。\n\n"
+            f"{scene_block}"
+            f"{notes_block}\n"
+            "=== 任务上下文开始 ===\n"
+            f"{context_text}\n"
+            "=== 任务上下文结束 ==="
+        )
+        resp = llm.invoke(
+            [SystemMessage(content=sys_prompt), HumanMessage(content=user_text)]
+        )
+        return str(getattr(resp, "content", "") or "").strip()
+    except Exception as e:
+        write_ui_log(f"[WARN] ⚠️ 专项报告生成失败: {str(e)[:120]}")
+        return ""
+
+
+def consultant_answer(question: str, context_text: str) -> str:
+    """任务咨询顾问：基于任务上下文回答用户问题。
+
+    独立功能角色（consultant），不在任务 loop 中。
+    """
+    try:
+        cfg = agents_config.get("consultant") or {}
+        llm = create_llm("CONSULTANT", temperature=0.2)
+        sys_prompt = (
+            f"Role: {cfg.get('role', '任务咨询顾问')}\n"
+            f"Goal: {cfg.get('goal', '回答任务相关问题')}\n"
+            f"Backstory: {cfg.get('backstory', '')}\n"
+            "直接输出回答正文，不使用 Markdown 标题（可用加粗/列表）。"
+        )
+        user_text = (
+            f"用户问题: {question}\n\n"
+            "请基于以下任务上下文回答。记录中没有的信息明确说明'任务记录中未找到'，"
+            "不要编造。回答时尽可能引用任务中的命令/结果/轮次作为依据。\n\n"
+            "=== 任务上下文开始 ===\n"
+            f"{context_text}\n"
+            "=== 任务上下文结束 ==="
+        )
+        resp = llm.invoke(
+            [SystemMessage(content=sys_prompt), HumanMessage(content=user_text)]
+        )
+        return str(getattr(resp, "content", "") or "").strip()
+    except Exception as e:
+        write_ui_log(f"[WARN] ⚠️ 任务咨询失败: {str(e)[:120]}")
+        return f"咨询失败: {str(e)[:200]}"
 
 
 # 当轮流式内容收集（思考/回复）：每轮结束后由任务引擎归档到 messages 表（role=trace），
@@ -637,21 +774,16 @@ def _log_tool_evidence(tool_name: str, tool_args: dict, output: str):
         pass
 
 
-def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5):
+def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, skill_mode: str = "none"):
     role_display = get_role_display_name(role_name)
     write_ui_log(f"[AGENT] 🎯 {role_display} 已接管任务，开始分析...")
-
-    # ========== 模块2: 插话注入（用户临时需求，在下一个 agent 执行时生效） ==========
-    interrupt_text = consume_interrupt_requests()
-    if interrupt_text:
-        system_text = system_text + "\n\n" + interrupt_text
-        write_ui_log(f"[AGENT] 📢 已注入用户插话需求")
 
     # ========== 模块1/10: RAG + Skill 上下文注入 ==========
     try:
         ctx = build_context_injections(
             target=CURRENT_TARGET,
             mission_history=CURRENT_HISTORY,
+            skill_mode=skill_mode,
         )
         if ctx:
             system_text = system_text + "\n\n" + ctx
@@ -823,10 +955,35 @@ def strategist_node(state: PenTestState) -> PenTestState:
     CURRENT_TARGET = state.get("target", "")
     CURRENT_HISTORY = state.get("mission_history", "") or ""
 
-    # 问题2优化: mission_history 从 state 读取（跨轮累积的摘要），
-    # mission.log 仍作为完整证据源读取（限长防膨胀）
+    # 完整上下文（不摘要不截断）：全量历史链 + 用户需求 + mission.log
     mission_hist = state.get("mission_history", "") or ""
-    log_text = read_mission_log(max_chars=20000)
+    user_reqs = state.get("user_requirements") or load_user_requirements()
+    log_text = read_mission_log(max_chars=100000)
+
+    # 谏言回炉：指挥官收到副官谏言后，结合自己想法重新制定策略
+    advice_block = ""
+    if state.get("deputy_advice"):
+        advice_block = (
+            "\n\n=== 副官谏言（上一轮意见相左，需你重新制定） ===\n"
+            f"{state['deputy_advice']}\n"
+            "请认真评估副官意见：合理则采纳，不合理则坚持并说明理由。"
+            "重新输出完整策略。"
+        )
+
+    # 当前轮次信息（指挥官掌握进度、判断收尾时机）
+    cur_round = int(state.get("current_round") or 0)
+    total_rounds = int(state.get("total_rounds") or 0)
+    round_line = f"当前轮次: {cur_round} / {total_rounds}" if total_rounds else f"当前轮次: {cur_round}"
+    if total_rounds and cur_round >= total_rounds - 1:
+        round_line += "（已接近安全上限，若无新进展应建议收尾总结）"
+
+    req_block = (
+        "\n\n=== 用户需求（任务约束，必须优先满足） ===\n"
+        f"{user_reqs}\n"
+        "用户需求是任务的硬约束：首轮制定策略时必须纳入；"
+        "若需求要求在任务结束时执行某操作，请明确将其列为后续各轮与收尾阶段必须落实的事项。"
+        if user_reqs else ""
+    )
 
     sys_prompt = (
         f"Role: {cfg['role']}\n"
@@ -836,8 +993,9 @@ def strategist_node(state: PenTestState) -> PenTestState:
         f"{get_batch_hint()}\n"
         f"{get_work_dir_hint()}\n"
         + (f"{get_scene_hint()}\n" if get_scene_hint() else "")
-        + "你会收到任务描述、历史战况摘要（mission_history）和 mission.log 最新正文。\n"
-        "mission.log 是权威证据源；mission_history 是先前轮次的摘要，供快速了解进展。\n"
+        + "你是整个任务的指挥官，负责总揽全部进度。你会收到完整历史战况（mission_history，"
+        "含之前每一轮的全部策略/需求/命令/执行结果）和 mission.log 正文。\n"
+        "mission.log 是权威证据源；mission_history 是完整记录，两者共同构成你对全局的掌握。\n"
         "你必须严格基于日志中出现的真实文本做判断，严禁编造未发生的发现。\n"
         "如果日志中包含 HTTP 响应、HTML、命令输出、报错、版本、框架指纹，"
         "不得说“日志为空”或“没有有效信息”，除非日志正文确实为空。"
@@ -845,38 +1003,164 @@ def strategist_node(state: PenTestState) -> PenTestState:
 
     task_prompt = (
         f"{task['description']}\n\n"
-        f"目标: {state['target']}\n\n"
-        "=== 历史战况摘要 (mission_history) 开始 ===\n"
+        f"目标: {state['target']}\n"
+        f"{round_line}\n"
+        f"{req_block}\n"
+        f"{advice_block}\n\n"
+        "=== 完整历史战况 (mission_history) 开始 ===\n"
         f"{mission_hist if mission_hist else '(首轮，暂无历史战况)'}\n"
-        "=== 历史战况摘要结束 ===\n\n"
-        "=== mission.log 最新正文开始 ===\n"
+        "=== 完整历史战况结束 ===\n\n"
+        "=== mission.log 正文开始 ===\n"
         f"{log_text}\n"
-        "=== mission.log 最新正文结束 ===\n\n"
-        "请结合以上历史摘要与最新日志：\n"
-        "1. 提取已确认事实；\n"
+        "=== mission.log 正文结束 ===\n\n"
+        "作为指挥官，请基于以上完整信息：\n"
+        "1. 确认用户需求与已确认事实；\n"
         "2. 识别技术栈/指纹；\n"
-        "3. 给出下一步策略。\n"
+        "3. 综合全局给出下一步策略（若评估任务目标已达成或无法继续，可明确建议收尾总结）。\n"
     )
 
     result = execute_agent_logic(
         "STRATEGIST",
-        [file_read_tool],
+        [file_read_tool, get_skill_content_tool],
         sys_prompt,
         task_prompt,
         max_steps=6,
+        skill_mode="index",
     )
-    return {**state, "strategy": result}
+    # 回炉时清除上一轮谏言，避免重复注入；保留 debate_count（图内条件边计数）
+    return {
+        **state,
+        "strategy": result,
+        "deputy_advice": "",
+        "deputy_verdict": "",
+    }
 
 
 def deputy_node(state: PenTestState) -> PenTestState:
     cfg = agents_config["deputy"]
     task = tasks_config["deputy_task"]
 
-    sys_prompt = f"Role: {cfg['role']}\nGoal: {cfg['goal']}\nBackstory: {cfg['backstory']}"
-    task_prompt = f"战略意图: {state['strategy']}\n\n{task['description']}\n请输出技术需求："
+    # 副官与指挥官拿相同完整上下文，独立分析自己的方案后再对比
+    mission_hist = state.get("mission_history", "") or ""
+    user_reqs = state.get("user_requirements") or load_user_requirements()
+    log_text = read_mission_log(max_chars=100000)
 
-    result = execute_agent_logic("DEPUTY", [], sys_prompt, task_prompt)
-    return {**state, "deputy_requirement": result}
+    req_block = (
+        "\n\n=== 用户需求（任务约束） ===\n"
+        f"{user_reqs}\n"
+        if user_reqs else ""
+    )
+
+    sys_prompt = (
+        f"Role: {cfg['role']}\n"
+        f"Goal: {cfg['goal']}\n"
+        f"Backstory: {cfg['backstory']}\n"
+        f"{COT_INSTRUCTION}\n"
+        + "你与指挥官拥有相同信息，是独立的第二指挥官。你的职责："
+        "1) 独立分析当前局面，形成你自己的后续方案（不得直接复述指挥官策略）；\n"
+        "2) 将你的方案与指挥官的策略对比：\n"
+        "   - 方向一致 → 输出最终指令（明确、可执行的技术需求），并在结论中标明 VERDICT: AGREE\n"
+        "   - 意见相左 → 输出你的方案要点与分歧原因（谏言），并在结论中标明 VERDICT: DISAGREE\n"
+        "大多数情况下你们会一致；仅在确有更优解或指挥官策略有明显缺陷时才提出异议。"
+    )
+
+    # 当前轮次信息（副官与指挥官掌握同样进度）
+    cur_round = int(state.get("current_round") or 0)
+    total_rounds = int(state.get("total_rounds") or 0)
+    round_line = f"当前轮次: {cur_round} / {total_rounds}" if total_rounds else f"当前轮次: {cur_round}"
+
+    task_prompt = (
+        f"{task['description']}\n\n"
+        f"目标: {state['target']}\n"
+        f"{round_line}\n"
+        f"{req_block}\n\n"
+        "=== 指挥官策略（待校验） ===\n"
+        f"{state.get('strategy', '')}\n\n"
+        "=== 完整历史战况 (mission_history) 开始 ===\n"
+        f"{mission_hist if mission_hist else '(暂无历史战况)'}\n"
+        "=== 完整历史战况结束 ===\n\n"
+        "=== mission.log 正文开始 ===\n"
+        f"{log_text}\n"
+        "=== mission.log 正文结束 ===\n\n"
+        "请先独立分析（参考历史与日志），再对比指挥官策略，按系统提示输出结论。"
+        "结论必须包含 VERDICT: AGREE 或 VERDICT: DISAGREE。"
+    )
+
+    result = execute_agent_logic(
+        "DEPUTY",
+        [get_skill_content_tool],
+        sys_prompt, task_prompt,
+        skill_mode="index",
+    )
+
+    # 解析校验结论：DISAGREE → 相左（回炉）；否则放行
+    verdict = "agree"
+    upper = (result or "").upper()
+    if "VERDICT: DISAGREE" in upper:
+        verdict = "disagree"
+    elif "VERDICT: AGREE" in upper:
+        verdict = "agree"
+    # 无明确标记时默认同意（防死循环）；若文本明显持异议也视为相左
+    elif any(k in upper for k in ("不认同", "不同意", "建议重新", "存在缺陷", "异议")):
+        verdict = "disagree"
+
+    debate_count = int(state.get("debate_count") or 0)
+    if verdict == "disagree" and debate_count < int(state.get("max_debate") or 3):
+        debate_count += 1
+        write_ui_log(f"🤝 副官与指挥官意见相左，谏言回炉（第 {debate_count}/{state.get('max_debate')} 次）")
+        return {
+            **state,
+            "deputy_requirement": "",
+            "deputy_verdict": "disagree",
+            "deputy_advice": result,
+            "debate_count": debate_count,
+        }
+
+    return {
+        **state,
+        "deputy_requirement": result,
+        "deputy_verdict": "agree",
+        "deputy_advice": "",
+        "debate_count": debate_count,
+    }
+
+
+# 破坏性命令危险特征表（operator 二次校验用）
+_DANGEROUS_PATTERNS = [
+    (re.compile(r"\brm\s+(?:-[a-z]+\s+)*[-/]?\s*/?\s*(\*|root|home|etc|usr|var|boot|sys|dev)\b", re.I),
+     "rm 删除系统关键目录/根目录"),
+    (re.compile(r"\brm\s+(?:-[a-z]*\s+)*-(?:[a-z]*r[a-z]*f|f[a-z]*r[a-z]*)\b", re.I),
+     "rm 递归强制删除（-rf/-fr 组合）"),
+    (re.compile(r"\b(del|rd|rmdir)\b.*(\\([A-Z]:)?\\\\|C:\\|D:\\|\*\.\*)", re.I),
+     "Windows 删除命令（del/rd/rmdir）指向根目录或通配全删"),
+    (re.compile(r"\bformat\b|\bmkfs\b|\bfdisk\b", re.I),
+     "格式化/分区操作"),
+    (re.compile(r"\bdd\s+.*\bof=/dev/(sd|nvme|hd|vd|mmc)", re.I),
+     "dd 写入原始磁盘设备"),
+    (re.compile(r"[>»]+\s*/dev/(sd|nvme|hd|vd|mmc)", re.I),
+     "重定向写入原始磁盘设备"),
+    (re.compile(r"\b(shutdown|reboot|halt|poweroff)\b", re.I),
+     "关机/重启/停机命令"),
+    (re.compile(r"\bkill\s+-9\s+(1\b|systemd|init|wininit)", re.I),
+     "kill -9 系统关键进程"),
+    (re.compile(r"\bDROP\s+(DATABASE|TABLE|SCHEMA)\b|\bTRUNCATE\s+", re.I),
+     "删除数据库/清空表"),
+    (re.compile(r"\b(cipher\s+/w|cleanmgr.*/sagerun|defrag\s+/c)\b", re.I),
+     "磁盘擦除/深度清理类"),
+]
+
+
+def _check_destructive_command(cmd: str):
+    """检查命令是否含破坏性特征，命中返回原因（str），否则返回 None。"""
+    if not cmd:
+        return None
+    try:
+        for pat, reason in _DANGEROUS_PATTERNS:
+            if pat.search(cmd):
+                return reason
+    except Exception:
+        pass
+    return None
 
 
 def operator_node(state: PenTestState) -> PenTestState:
@@ -906,22 +1190,47 @@ def operator_node(state: PenTestState) -> PenTestState:
         f"{get_batch_hint()}\n"
         f"{get_work_dir_hint()}\n"
         + (f"{get_scene_hint()}\n" if get_scene_hint() else "")
-        + "【常见工具知识】aptools 目录可能包含以下知名工具（目录存在与否以 list 结果为准，"
-        "但可根据需求主动查找对应工具目录）：nmap(端口扫描)、sqlmap(SQL注入)、"
-        "dirsearch/ffuf(目录爆破)、fscan(内网扫描)、nuclei(漏洞扫描)、"
-        "hydra(弱口令)、gobuster(目录/子域)、nikto(Web扫描)、masscan(快速端口扫描)、"
-        "wpscan(WordPress)、metasploit(漏洞利用)。若目录列表中出现这些工具名，"
-        "直接使用即可，无需怀疑其可用性。\n"
+        + "你是战术执行专家：把副官校验后的指令细化为精确、可执行的具体命令。\n"
+        "【破坏性命令安全过滤（最高优先级）】\n"
+        "严禁生成以下破坏性命令：\n"
+        "- 删除/格式化类: rm -rf /、rm -rf /*、del /f /s /q C:\\、format、mkfs、fdisk 全盘操作\n"
+        "- 磁盘写入破坏类: dd 写入 /dev/sd*、/dev/nvme*、> /dev/sd* 等原始设备\n"
+        "- 系统关机/重启/崩溃类: shutdown、reboot、halt、poweroff、kill -9 系统关键进程(PID 1 或系统服务)\n"
+        "- 清空数据库/生产数据类: DROP DATABASE、TRUNCATE 生产表、删库命令\n"
+        "若需求涉及此类命令，必须改写为无害的替代方案（如仅展示计划、导出到文件、在隔离目录操作），"
+        "并在命令前注明 [SAFE-MODIFIED] 说明原命令被拦截的原因。\n"
+        "【按系统与工具精确生成】\n"
+        "命令必须与当前操作系统匹配（见系统提示），Windows 用 PowerShell/cmd 语法，Linux 用 bash 语法。\n"
+        "工具调用参数默认不一定正确：优先使用工具目录中的知名工具（nmap/sqlmap/dirsearch/fscan/nuclei/hydra/"
+        "gobuster/nikto/masscan/wpscan/metasploit 等，目录存在性以 list 结果为准）；\n"
+        "工具用法不确定时，命令序列第一行可包含只读探测（如 uname -a、type nmap、nmap -h 查看帮助），"
+        "由执行引擎执行后确认再进入正式命令。\n"
+        "【强制要求】先查看工具目录确认工具存在，再生成命令；工具目录有匹配工具时必须使用工具，"
+        "禁止自写脚本重复实现。\n"
         + (recommend + "\n" if recommend else "")
-        + "【强制要求】先查看工具目录确认工具存在，再生成命令；"
-          "工具目录有匹配工具时必须使用工具，禁止自写脚本重复实现。"
     )
     task_prompt = (
         task["description"].format(target=state["target"])
         + f"\n\n{os_hint}\nDeputy需求: {state['deputy_requirement']}"
     )
 
-    result = execute_agent_logic("OPERATOR", [list_custom_tool], sys_prompt, task_prompt)
+    result = execute_agent_logic(
+        "OPERATOR",
+        [list_custom_tool, get_skill_content_tool],
+        sys_prompt, task_prompt,
+        skill_mode="full",
+    )
+
+    # 破坏性命令二次校验（模型可能漏检）：命中危险模式则拦截并标注
+    danger = _check_destructive_command(result)
+    if danger:
+        write_ui_log(f"🛡️ 已拦截破坏性命令: {danger}")
+        result = (
+            "[SAFE-MODIFIED] 原命令被安全过滤拦截（破坏性风险）:\n"
+            f"{result}\n\n"
+            f"原因: {danger}\n"
+            "请改用无害替代方案（如仅探测/导出到文件/隔离目录操作）。"
+        )
     return {**state, "operator_command": result}
 
 
@@ -954,31 +1263,55 @@ def auditor_node(state: PenTestState) -> PenTestState:
     return {**state, "execution_result": result}
 
 
-def reporter_node(state: PenTestState) -> PenTestState:
-    cfg = agents_config["reporter"]
-    task = tasks_config["reporting_task"]
-    log_path = get_core_path(config.LOG_FILE_PATH)
+def inspector_node(state: PenTestState) -> PenTestState:
+    """验证与进度官：验证执行结果真实性（防幻觉）、更新结构化记忆、评估进度。
 
-    # 问题3: 使用带时间戳的报告文件名（由 GUI 预置到 state，或动态生成）
-    md_path = state.get("report_md_path") or config.REPORT_FILE_PATH
+    输出完整轮次结论（inspector_report），由任务引擎回传指挥官下一轮。
+    """
+    cfg = agents_config.get("inspector") or {}
+    task = tasks_config.get("inspector_task") or {}
+
+    # 对照工具证据验证执行结果（从任务级工具记录取本轮真实输出）
+    exec_result = str(state.get("execution_result") or "").strip()
+    evidence_lines = []
+    try:
+        from task_logging import get_task_id as _gtid, take_tool_results as _ttr
+        tid = _gtid()
+        if tid:
+            for tool_name, args, output in _ttr(tid) or []:
+                snippet = str(output or "")[:500].replace("\n", " ")
+                evidence_lines.append(f"- {tool_name}({json.dumps(args, ensure_ascii=False)[:200]}): {snippet}")
+    except Exception:
+        pass
+
+    evidence_block = "\n".join(evidence_lines) if evidence_lines else "（无工具调用记录）"
 
     sys_prompt = (
-        f"Role: {cfg['role']}\n"
-        f"Goal: {cfg['goal']}\n"
-        f"Backstory: {cfg['backstory']}\n"
+        f"Role: {cfg.get('role', '验证与进度官')}\n"
+        f"Goal: {cfg.get('goal', '验证执行结果真实性并评估任务进度')}\n"
+        f"Backstory: {cfg.get('backstory', '')}\n"
         f"{COT_INSTRUCTION}\n"
-        "你必须基于 mission.log 生成报告，mission.log 是唯一证据源。"
+        "你是验证与进度官，职责：\n"
+        "1) 防幻觉验证：对照下方工具调用证据，判断执行结果中哪些发现是真实可确认的，"
+        "哪些是模型推测/编造。真实事实明确标注【已确认】，推测项标注【推测】。\n"
+        "2) 进度评估：基于本轮执行与历史，判断任务处于什么阶段，下一步是否有价值的方向；"
+        "若目标已达成或无可推进方向，明确输出【建议收尾】。\n"
+        "3) 输出完整结论（不写报告、不截断关键信息），供指挥官掌握全局。"
     )
     task_prompt = (
-        f"{task['description']}\n\n"
-        f"目标: {state['target']}\n"
-        f"日志文件: {log_path}\n"
-        f"报告写入路径: {md_path}\n"
-        "请先读取日志，再撰写报告并写入文件（写入上述报告路径）。"
+        f"目标: {state.get('target', '')}\n\n"
+        "=== 本轮执行结果 ===\n"
+        f"{exec_result if exec_result else '（本轮无执行输出）'}\n\n"
+        "=== 本轮工具调用证据 ===\n"
+        f"{evidence_block}\n\n"
+        "=== 完整历史战况 (mission_history) 开始 ===\n"
+        f"{state.get('mission_history', '') or '（首轮，暂无历史）'}\n"
+        "=== 完整历史战况结束 ===\n\n"
+        "请按系统提示输出验证结论与进度评估。"
     )
 
-    result = execute_agent_logic("REPORTER", [file_read_tool, file_write_tool], sys_prompt, task_prompt, max_steps=6)
-    return {**state, "final_report": result, "report_md_path": md_path}
+    result = execute_agent_logic("INSPECTOR", [file_read_tool], sys_prompt, task_prompt)
+    return {**state, "inspector_report": result}
 
 
 def html_reporter_node(state: PenTestState) -> PenTestState:
@@ -989,10 +1322,19 @@ def html_reporter_node(state: PenTestState) -> PenTestState:
     from report_template import REPORT_CSS
     css_template = REPORT_CSS
 
-    # 问题3: 使用带时间戳的报告文件名（与 reporter 对应）
+    # 问题3: 使用带时间戳的报告文件名
     md_path = state.get("report_md_path") or config.REPORT_FILE_PATH
     html_path = state.get("report_html_path") or (
         str(Path(md_path).with_suffix(".html"))
+    )
+
+    # 完整上下文（直接基于全量记录 + 用户需求）
+    mission_hist = state.get("mission_history", "") or ""
+    user_reqs = state.get("user_requirements") or load_user_requirements()
+    req_block = (
+        "\n\n=== 用户需求（必须逐条覆盖，未落实的需求要在报告中明确说明状态） ===\n"
+        f"{user_reqs}"
+        if user_reqs else ""
     )
 
     sys_prompt = (
@@ -1003,10 +1345,15 @@ def html_reporter_node(state: PenTestState) -> PenTestState:
     )
     task_prompt = (
         task["description"]
-        + "\n\n以下是报告基础内容：\n"
-        + state.get("final_report", "")
-        + f"\n\nMD 报告文件: {md_path}\nHTML 报告写入路径: {html_path}"
+        + "\n\n=== 完整任务记录（含每一轮策略/指令/命令/执行结果/验证结论）开始 ===\n"
+        + (mission_hist if mission_hist else "（无历史记录）")
+        + "\n=== 完整任务记录结束 ===\n"
+        + req_block
+        + f"\n\n你需要同时生成两份报告：\n"
+        f"1. MD 报告 → 写入: {md_path}\n"
+        f"2. HTML 报告 → 写入: {html_path}\n"
+        "两份内容应一致（HTML 使用给定 CSS 排版）。"
     )
 
-    result = execute_agent_logic("HTML_REPORTER", [file_read_tool, file_write_tool], sys_prompt, task_prompt)
-    return {**state, "final_html": result, "report_html_path": html_path}
+    result = execute_agent_logic("HTML_REPORTER", [file_read_tool, file_write_tool], sys_prompt, task_prompt, max_steps=10)
+    return {**state, "final_html": result, "report_md_path": md_path, "report_html_path": html_path}

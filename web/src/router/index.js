@@ -8,6 +8,7 @@ const routes = [
   { path: '/projects', name: 'projects', component: () => import('../views/ProjectsView.vue'), meta: { title: '项目与资产' } },
   { path: '/history', name: 'history', component: () => import('../views/HistoryView.vue'), meta: { title: '历史会话' } },
   { path: '/reports', name: 'reports', component: () => import('../views/ReportsView.vue'), meta: { title: '报告中心' } },
+  { path: '/consult', name: 'consult', component: () => import('../views/ConsultView.vue'), meta: { title: '任务咨询' } },
   { path: '/settings', name: 'settings', component: () => import('../views/SettingsView.vue'), meta: { title: '系统设置' } },
   { path: '/agents', name: 'agents', component: () => import('../views/AgentsView.vue'), meta: { title: 'Agent 管理' } },
   { path: '/skills', name: 'skills', component: () => import('../views/SkillsView.vue'), meta: { title: 'Skills 技能' } },

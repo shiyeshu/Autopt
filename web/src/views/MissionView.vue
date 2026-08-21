@@ -42,47 +42,45 @@
           <div class="two-col">
             <el-form-item>
               <template #label>
-                <span class="field-label"><el-icon><RefreshRight /></el-icon> 攻击轮次</span>
+                <span class="field-label"><el-icon><Lock /></el-icon> 安全上限(轮)</span>
               </template>
-              <el-input-number v-model="rounds" :min="1" :max="1000" style="width: 100%" />
+              <el-input-number v-model="safetyLimit" :min="1" :max="1000" style="width: 100%" />
+              <div class="field-tip">对话式循环防死循环兜底（默认 50）</div>
             </el-form-item>
             <el-form-item>
               <template #label>
-                <span class="field-label"><el-icon><Timer /></el-icon> 日志轮询 (s)</span>
+                <span class="field-label"><el-icon><ChatLineSquare /></el-icon> 谏言上限(次)</span>
               </template>
-              <el-input-number
-                v-model="pollInterval"
-                :min="0.5"
-                :max="10"
-                :step="0.5"
-                style="width: 100%"
-              />
+              <el-input-number v-model="debateLimit" :min="0" :max="20" style="width: 100%" />
+              <div class="field-tip">指挥官↔副官意见相左回炉重试上限</div>
             </el-form-item>
           </div>
 
-          <el-form-item>
-            <template #label>
-              <span class="field-label">
-                <el-icon><Opportunity /></el-icon> 任务类型
-              </span>
-            </template>
-            <el-select v-model="sceneId" placeholder="默认（无特殊场景）" clearable style="width: 100%">
-              <el-option label="默认（无特殊场景）" value="" />
-              <el-option
-                v-for="s in scenes"
-                :key="s.id"
-                :label="`${s.name}${s.description ? ' - ' + s.description : ''}`"
-                :value="s.id"
-              />
-            </el-select>
-          </el-form-item>
+          <div class="two-col">
+            <el-form-item>
+              <template #label>
+                <span class="field-label">
+                  <el-icon><Opportunity /></el-icon> 任务类型
+                </span>
+              </template>
+              <el-select v-model="sceneId" placeholder="默认（无特殊场景）" clearable style="width: 100%">
+                <el-option label="默认（无特殊场景）" value="" />
+                <el-option
+                  v-for="s in scenes"
+                  :key="s.id"
+                  :label="`${s.name}${s.description ? ' - ' + s.description : ''}`"
+                  :value="s.id"
+                />
+              </el-select>
+            </el-form-item>
+          </div>
 
           <div class="ctrl-btns">
             <el-button
               type="primary"
               class="start-btn"
               :loading="starting"
-              :disabled="starting"
+              :disabled="starting || (currentTask && currentTask.running)"
               @click="handleStart"
             >
               <el-icon style="margin-right: 6px"><Rocket /></el-icon>
@@ -155,17 +153,6 @@
             class="err-alert"
           />
 
-          <!-- DEBUG-ONLY: 报告样式预览按钮（临时调试用，后续删除） -->
-          <el-button
-            class="debug-btn"
-            size="small"
-            text
-            type="info"
-            @click="openReportPreview"
-          >
-            <el-icon style="margin-right: 4px"><View /></el-icon>
-            调试: 报告样式预览
-          </el-button>
           </el-form>
           </el-tab-pane>
 
@@ -208,8 +195,14 @@
                 <span class="th-sub">模拟终端 · 按角色着色</span>
               </div>
               <div class="th-right">
-                <span class="th-status" :class="statusText === 'IDLE' ? 'idle' : 'live'">
+                <span
+                  class="th-status"
+                  :class="statusClass"
+                >
                   ● {{ statusText }}
+                </span>
+                <span v-if="currentTask && currentTask.current_round" class="th-round">
+                  {{ currentTask.current_round }}/{{ currentTask.max_rounds || '–' }}
                 </span>
                 <el-button
                   text
@@ -229,7 +222,6 @@
             <div class="terminal-body-wrap">
               <Terminal
                 ref="terminalRef"
-                :poll-interval-ms="pollInterval * 1000"
                 :paused="paused"
                 :task-id="currentTaskId"
                 @mission="onMission"
@@ -265,12 +257,12 @@
       </div>
     </div>
 
-    <!-- 插话面板（任务运行中） -->
+    <!-- 插话面板（统一输入：运行中=插话，已停止=继续） -->
     <transition name="fade">
       <div v-if="interruptVisible" class="interrupt-wrap">
         <div class="interrupt-panel">
           <div class="interrupt-head">
-            <span class="interrupt-title">插入需求</span>
+            <span class="interrupt-title">插入需求 / 继续任务</span>
             <el-button text circle size="small" @click="interruptVisible = false">
               <el-icon><Close /></el-icon>
             </el-button>
@@ -279,12 +271,12 @@
             v-model="interruptText"
             type="textarea"
             :rows="3"
-            placeholder="例如: 额外扫描 8080 端口&#10;任务运行中随时插入，下个 Agent 执行时生效"
+            placeholder="例如: 额外扫描 8080 端口&#10;运行中=指挥官下一轮执行；已停止=恢复任务并交指挥官"
           />
           <div class="interrupt-actions">
             <el-button type="primary" size="small" :disabled="!interruptText.trim()" @click="sendInterrupt">
               <el-icon style="margin-right: 4px"><Promotion /></el-icon>
-              发送插话
+              发送
             </el-button>
           </div>
         </div>
@@ -459,8 +451,8 @@ const TEMP_PROJECT_ID = '__temp__'
 const projectOptions = ref([{ label: '🕐 临时项目（默认）', value: TEMP_PROJECT_ID }])
 const projectId = ref(TEMP_PROJECT_ID)
 const target = ref('')
-const rounds = ref(3)
-const pollInterval = ref(2.0)
+const safetyLimit = ref(50)   // 对话式循环安全上限（防死循环兜底）
+const debateLimit = ref(3)    // 指挥官↔副官谏言回炉重试上限
 const starting = ref(false)
 
 // 任务类型（场景）——只做选择，管理在"任务场景"页面
@@ -547,10 +539,10 @@ function startMissionPayload(extra = {}) {
   const now = new Date().toLocaleTimeString('zh-CN', { hour12: false })
   return {
     target: t,
-    max_rounds: Math.max(1, Math.floor(rounds.value || 1)),
-    poll_interval: pollInterval.value || 2.0,
+    max_rounds: Math.max(1, Math.floor(safetyLimit.value || 50)),
     project_id: pid,
     scene_id: sceneId.value || null,
+    debate_limit: Math.max(0, Math.floor(debateLimit.value ?? 3)),
     task_title: extra.resume_task_id ? `${t}（续 #${extra.resume_task_id}） ${now}` : `${t} (${now})`,
     ...extra,
   }
@@ -565,6 +557,9 @@ async function handleStart() {
   starting.value = true
   try {
     const extra = pendingResumeId.value ? { resume_task_id: pendingResumeId.value } : {}
+    if (extra.resume_task_id && appStore.resumeRequirement) {
+      extra.requirement = appStore.resumeRequirement
+    }
     const isResume = !!extra.resume_task_id
     const res = await missionApi.start(startMissionPayload(extra))
     appStore.updateMission(res.data)
@@ -574,6 +569,7 @@ async function handleStart() {
       appStore.currentTaskId = res.data.task_id
     }
     pendingResumeId.value = null
+    appStore.resumeRequirement = ''
     if (terminalRef.value) terminalRef.value.clear()
     await loadMissions()
     ElMessage.success(isResume ? '任务已启动，将延续历史会话上下文' : '任务已启动')
@@ -590,7 +586,7 @@ const continueRounds = ref(3)
 const continueReq = ref('')
 
 function openContinue() {
-  continueRounds.value = Math.max(1, Math.floor(rounds.value || 1))
+  continueRounds.value = Math.max(1, Math.floor(safetyLimit.value || 50))
   continueReq.value = ''
   continueVisible.value = true
 }
@@ -601,35 +597,23 @@ async function doContinue() {
   if (!lastTaskId || (cur && cur.running)) return
   starting.value = true
   try {
-    const t = target.value.trim() || (cur && cur.target) || ''
-    if (!t) {
-      ElMessage.warning('目标为空，无法继续')
-      continueVisible.value = false
-      return
-    }
-    const extra = { resume_task_id: lastTaskId }
-    if (continueReq.value.trim()) {
-      try {
-        await missionApi.interrupt(continueReq.value.trim())
-      } catch (e) {
-        /* ignore */
-      }
-    }
-    const now = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-    const res = await missionApi.start({
-      ...startMissionPayload(extra),
-      max_rounds: Math.max(1, Math.floor(continueRounds.value || 1)),
-      task_title: `${t}（续 #${lastTaskId}） ${now}`,
-    })
-    appStore.updateMission(res.data)
-    if (res.data.task_id) {
-      currentTaskId.value = res.data.task_id
-      appStore.currentTaskId = res.data.task_id
-    }
+    const rounds = Math.max(1, Math.floor(continueRounds.value || 1))
+    const content = continueReq.value.trim() || '请继续上次任务'
+    // 统一机制：已停止任务输入 = 继续（恢复+追加需求）
+    const res = await missionApi.taskInput(lastTaskId, content, rounds)
     continueVisible.value = false
-    if (terminalRef.value) terminalRef.value.clear()
-    await loadMissions()
-    ElMessage.success('任务已继续，正在加载历史上下文...')
+    if (res.data.task) {
+      appStore.updateMission(res.data.task)
+      if (res.data.task.task_id) {
+        currentTaskId.value = res.data.task.task_id
+        appStore.currentTaskId = res.data.task.task_id
+      }
+      if (terminalRef.value) terminalRef.value.clear()
+      await loadMissions()
+      ElMessage.success('任务已继续，正在加载历史上下文...')
+    } else {
+      ElMessage.warning('任务未处于可继续状态')
+    }
   } catch (e) {
     /* 拦截器已提示 */
   } finally {
@@ -652,7 +636,11 @@ async function handleStop() {
     await missionApi.stop(tid)
     const idx = missions.value.findIndex((m) => m.task_id === tid)
     if (idx >= 0) missions.value[idx] = { ...missions.value[idx], status: 'stopping' }
-    ElMessage.warning('正在停止...')
+    // 状态栏立即进入 STOPPING（不等 WS 事件，停止需等当前轮走完）
+    if (!currentTaskId.value || tid === currentTaskId.value) {
+      statusText.value = 'STOPPING'
+    }
+    ElMessage.warning('正在停止（需等当前轮次执行完）...')
   } catch (e) {
     /* 取消 */
   }
@@ -663,8 +651,10 @@ async function downloadReport(type) {
   const name = currentReport.value[type]
   if (!name) return
   try {
+    // 注意：api 的 baseURL 已是 /api，URL 用相对路径（/reports/...），
+    // 写 /api/reports/... 会变成 /api/api/... 导致 404 空文件
     const res = await api.get(
-      `/api/reports/file?name=${encodeURIComponent(name.split(/[\\/]/).pop())}&download=1`,
+      `reports/file?name=${encodeURIComponent(name.split(/[\\/]/).pop())}&download=1`,
       { responseType: 'blob' }
     )
     const url = URL.createObjectURL(res.data)
@@ -687,6 +677,13 @@ const hasReport = computed(() => !!currentReport.value.md || !!currentReport.val
 const terminalRef = ref(null)
 const paused = ref(false)
 const statusText = ref('IDLE')
+
+// 状态徽章样式映射（IDLE=灰 / STOPPING=橙 / 其他=绿脉冲）
+const statusClass = computed(() => {
+  if (statusText.value === 'IDLE') return 'idle'
+  if (statusText.value === 'STOPPING') return 'stopping'
+  return 'live'
+})
 
 function onMission(payload) {
   if (!payload) return
@@ -714,10 +711,11 @@ function onMission(payload) {
   appStore.updateMission(payload)
   // 界面状态（终端灯/状态条）仅当前聚焦任务更新
   if (!currentTaskId.value || payload.task_id === currentTaskId.value) {
-    if (payload.running) statusText.value = '● LIVE'
+    // stopping 优先于 running（停止请求后 worker 仍在跑当前轮，running 仍为 true）
+    if (payload.status === 'stopping') statusText.value = 'STOPPING'
+    else if (payload.running) statusText.value = '● LIVE'
     else if (payload.status === 'completed') statusText.value = 'COMPLETED'
     else if (payload.status === 'failed') statusText.value = 'FAILED'
-    else if (payload.status === 'stopping') statusText.value = 'STOPPING'
     else statusText.value = 'IDLE'
     if (!payload.running && (payload.status === 'completed' || payload.status === 'failed')) {
       loadTaskAssets()
@@ -732,12 +730,6 @@ function togglePause() {
 
 function clearTerminal() {
   if (terminalRef.value) terminalRef.value.clear()
-}
-
-// DEBUG-ONLY: 打开报告样式预览（临时调试用，后续删除）
-function openReportPreview() {
-  const token = localStorage.getItem('autopt-token') || ''
-  window.open(`/api/debug/report-preview?token=${encodeURIComponent(token)}`, '_blank')
 }
 
 // ---------- 插话 ----------
@@ -818,11 +810,26 @@ function onBubblePointerUp() {
 async function sendInterrupt() {
   const text = interruptText.value.trim()
   if (!text) return
+  const tid = currentTaskId.value
+  if (!tid) {
+    ElMessage.warning('请先选择任务（运行中插话 / 已停止则视为继续）')
+    return
+  }
   try {
-    await missionApi.interrupt(text)
+    const res = await missionApi.taskInput(tid, text)
     interruptText.value = ''
     interruptVisible.value = false
-    ElMessage.success('已插入需求，将在下一个 Agent 执行时生效')
+    if (res.data.mode === 'continue' && res.data.task) {
+      // 已停止 → 自动继续
+      appStore.updateMission(res.data.task)
+      if (res.data.task.task_id) {
+        currentTaskId.value = res.data.task.task_id
+        appStore.currentTaskId = res.data.task.task_id
+      }
+      ElMessage.success('任务已继续，需求将交指挥官处理')
+    } else {
+      ElMessage.success('已插入需求，指挥官下一轮将执行')
+    }
   } catch (e) {
     /* 拦截器已提示 */
   }
@@ -988,6 +995,13 @@ onActivated(() => {
   gap: 10px;
 }
 
+.field-tip {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+  line-height: 1.4;
+  margin-top: 2px;
+}
+
 /* START / STOP：水平并排、等宽等高、完全对齐 */
 .ctrl-btns {
   display: flex;
@@ -1018,6 +1032,11 @@ onActivated(() => {
 .ctrl-btns :deep(.el-button.is-disabled) {
   color: var(--el-text-color-placeholder) !important;
   background: var(--el-disabled-bg-color) !important;
+}
+.ctrl-btns :deep(.el-button.is-loading) {
+  opacity: 0.7;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 .artifacts {
@@ -1052,12 +1071,6 @@ onActivated(() => {
 
 .err-alert {
   margin-top: 12px;
-}
-
-/* DEBUG-ONLY: 调试按钮（后续删除） */
-.debug-btn {
-  margin-top: 6px;
-  width: 100%;
 }
 
 .resume-alert {
@@ -1109,6 +1122,7 @@ onActivated(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 .terminal-body-wrap {
   flex: 1;
@@ -1236,6 +1250,7 @@ onActivated(() => {
   justify-content: space-between;
   padding: 8px 14px;
   border-bottom: 1px solid var(--el-border-color-light);
+  flex-shrink: 0; /* 终端内容超高时不压缩头部（状态/轮次/暂停按钮保持可见） */
 }
 .th-left {
   display: flex;
@@ -1264,8 +1279,23 @@ onActivated(() => {
   color: #059669;
   animation: pulse 1.2s infinite;
 }
+.th-status.stopping {
+  color: #b45309;
+  animation: pulse 1.2s infinite;
+}
 .th-status.idle {
   color: var(--el-text-color-secondary);
+}
+.th-round {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  border: 1px solid var(--el-color-primary-light-5);
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* 插话面板 */

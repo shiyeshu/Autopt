@@ -1,8 +1,18 @@
 # config.py (支持 base_url)
-# 架构3：配置集中化 —— 所有路径基于 PROJECT_ROOT 计算，.env 只保留密钥与覆盖项
+# 架构3：配置集中化 —— 所有路径基于 PROJECT_ROOT 计算。
+# 配置源：DB settings 表为唯一权威源；.env 仅作首次引导（首次启动迁移后不再读取）。
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+
+
+def _load_db_settings() -> dict:
+    """从 DB settings 表读取全部配置；失败时返回空（首次部署 DB 未就绪时兜底）。"""
+    try:
+        import database as _db
+        return _db.all_settings()
+    except Exception:
+        return {}
 
 
 class Config:
@@ -13,9 +23,16 @@ class Config:
         self.PROJECT_ROOT = Path(__file__).resolve().parent
         self.TEAM_DIR = self.PROJECT_ROOT
 
-        # 加载 .env（固定从项目根加载，不依赖 CWD）
+        # 1) 加载 .env（仅首次引导；DB 有配置后 .env 不再生效）
         env_path = self.PROJECT_ROOT / ".env"
         load_dotenv(dotenv_path=env_path, override=False)
+
+        # 2) DB settings 为权威源：把 DB 值写入 os.environ（覆盖 .env），
+        #    使所有 os.getenv/os.environ 读取点（config/子进程/auth/调试开关）统一生效
+        db_cfg = _load_db_settings()
+        for k, v in db_cfg.items():
+            if v is not None and str(v).strip():
+                os.environ[str(k)] = str(v)
 
         # 路径配置：全部解析为基于 PROJECT_ROOT 的绝对路径
         self.TOOLS_ROOT_DIR = self._resolve_path_env("TOOLS_ROOT_DIR", "aptools")
@@ -29,7 +46,10 @@ class Config:
 
         # 验证必要配置
         if not self.OPENAI_API_KEY:
-            raise ValueError("OPENAI_API_KEY not found in .env file!")
+            raise ValueError(
+                "OPENAI_API_KEY not found! 请先运行 python install.py 完成配置，"
+                "或配置后重启服务。"
+            )
 
     def _resolve_path_env(self, key: str, default_rel: str) -> str:
         """将环境变量中的路径解析为绝对路径；空值/相对值均以 PROJECT_ROOT 为基准。"""
@@ -62,8 +82,12 @@ class Config:
         return str(md_path), str(html_path)
 
     def get_agent_model(self, role: str) -> str:
-        """获取指定角色的模型"""
-        return os.getenv(f"{role}_MODEL", "gpt-4o")
+        """获取指定角色的模型：优先角色专属配置，其次全局 OPENAI_MODEL，最后默认 gpt-4o。"""
+        return (
+            os.getenv(f"{role}_MODEL")
+            or os.getenv("OPENAI_MODEL")
+            or "gpt-4o"
+        )
 
     def get_agent_api_key(self, role: str) -> str:
         """获取指定角色的API Key"""

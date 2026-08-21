@@ -12,6 +12,7 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -48,27 +49,81 @@ def _safe_script_name(name: str) -> str:
 
 
 def _parse_frontmatter(text: str) -> tuple[dict, str]:
-    """解析 --- front matter --- 与正文。无 front matter 时整文件为正文。"""
+    """解析 --- front matter --- 与正文。无 front matter 时整文件为正文。
+
+    支持 YAML 折叠块语法（description: >- / | 等多行值），
+    用 PyYAML 解析 front matter；失败时回退简易解析。
+    description 为空时回退到正文首个非空段落（供界面显示简介）。
+    """
     fm = {}
     content = text
-    if text.lstrip().startswith("---"):
-        lines = text.splitlines()
-        end = None
-        for i in range(1, len(lines)):
-            if lines[i].strip() == "---":
-                end = i
-                break
-        if end is not None:
-            fm_lines = lines[1:end]
-            content = "\n".join(lines[end + 1:]).strip()
-            for line in fm_lines:
-                if ":" not in line:
+    if not text.lstrip().startswith("---"):
+        # 无 front matter：尝试从正文提取简介
+        fm["description"] = _extract_desc_from_body(content)
+        return fm, content
+
+    lines = text.splitlines()
+    end = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end = i
+            break
+    if end is None:
+        return fm, content
+    fm_text = "\n".join(lines[1:end])
+    content = "\n".join(lines[end + 1:]).strip()
+
+    # 优先 PyYAML 完整解析（支持折叠块/多行值/注释）
+    try:
+        import yaml as _yaml
+        parsed = _yaml.safe_load(fm_text)
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                if v is None:
                     continue
-                key, _, val = line.partition(":")
-                key = key.strip().lower()
-                val = val.strip().strip('"').strip("'")
+                key = str(k).strip().lower()
+                val = str(v).strip()
+                if key == "description" and not val:
+                    continue  # 空描述不覆盖，稍后回退正文
                 fm[key] = val
+            if not fm.get("description"):
+                fm["description"] = _extract_desc_from_body(content)
+            return fm, content
+    except Exception:
+        pass
+
+    # 回退：简易 key: value 逐行解析
+    for line in fm_text.splitlines():
+        if ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        key = key.strip().lower()
+        val = val.strip().strip('"').strip("'")
+        if key == "description" and not val:
+            continue
+        fm[key] = val
+    if not fm.get("description"):
+        fm["description"] = _extract_desc_from_body(content)
     return fm, content
+
+
+def _extract_desc_from_body(body: str, max_len: int = 120) -> str:
+    """从正文提取简介：取第一个非空正文段落（跳过标题/代码块）。"""
+    if not body or not body.strip():
+        return ""
+    for para in body.splitlines():
+        p = para.strip()
+        if not p:
+            continue
+        if p.startswith("#"):
+            continue
+        if p.startswith("```"):
+            continue
+        # 去掉行内 Markdown 符号，取纯文本
+        clean = re.sub(r"[*_`#>\-]", "", p).strip()
+        if len(clean) >= 4:
+            return clean[:max_len]
+    return ""
 
 
 def _parse_md_skill(file_path: Path) -> dict:
@@ -270,6 +325,22 @@ class SkillManager:
             ).fetchall()
             return [r["name"] for r in rows]
 
+    def get_skill_index(self) -> str:
+        """返回激活 skill 的名称+简介索引（供指挥官/副官常驻注入，节省 token）。"""
+        with _lock, _conn() as conn:
+            rows = conn.execute(
+                "SELECT name, title, description FROM skills WHERE enabled=1 ORDER BY id ASC"
+            ).fetchall()
+        if not rows:
+            return ""
+        parts = ["【已启用的技能索引（需要时可用 get_skill_content 工具获取完整正文）】"]
+        for r in rows:
+            name = r["name"]
+            title = r["title"] or name
+            desc = (r["description"] or "").strip()
+            parts.append(f"- {name}: {title}" + (f" — {desc[:80]}" if desc else ""))
+        return "\n".join(parts)
+
     def get_active_skills_content(self) -> str:
         """返回所有已激活 skill 的格式化文本（含脚本路径提示），用于注入 Agent system prompt。"""
         with _lock, _conn() as conn:
@@ -343,6 +414,186 @@ class SkillManager:
                          data.get("content") or "", scripts_json,
                          1 if data.get("enabled", 1) else 0, _now(), name),
                     )
+
+    # ---------- 导入（zip / 文件夹） ----------
+    def _unique_name(self, name: str) -> str:
+        """若 skill 名已存在，返回 原名+随机后缀（不覆盖同名）。"""
+        name = (name or "").strip()
+        if not _NAME_RE.fullmatch(name):
+            name = re.sub(r"[^A-Za-z0-9_]", "_", name).strip("_") or "skill"
+        if self.get_skill(name) is None and not (SKILLS_DIR / name).exists():
+            return name
+        import random
+        import string
+        for _ in range(20):
+            suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
+            cand = f"{name}_{suffix}"
+            if self.get_skill(cand) is None and not (SKILLS_DIR / cand).exists():
+                return cand
+        return f"{name}_{int(time.time())}"
+
+    def _safe_zip_path(self, entry_path: str) -> Optional[Path]:
+        """zip 条目路径安全校验（防 zip-slip）：返回解压目标绝对路径，非法返回 None。"""
+        name = entry_path.replace("\\", "/")
+        p = Path(name)
+        if p.is_absolute() or ".." in p.parts:
+            return None
+        return p
+
+    def import_skills_from_zip(self, zip_bytes: bytes) -> dict:
+        """从 zip 字节导入一个或多个 skill。
+
+        兼容结构：
+        - <name>/SKILL.md (+ scripts/)        单 skill 目录
+        - skills/<name>/SKILL.md               Claude 标准目录
+        - <name>.md                            旧式单文件
+        同名不覆盖：自动生成 原名+随机后缀。
+        返回 {"imported": N, "renamed": M, "skipped": K}
+        """
+        import io
+        import zipfile
+
+        results = {"imported": 0, "renamed": 0, "skipped": 0}
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
+        except zipfile.BadZipFile:
+            raise ValueError("不是有效的 zip 文件")
+
+        # 收集条目：安全路径 → (原始名, bytes)
+        entries: dict[str, bytes] = {}
+        for info in zf.infolist():
+            rel = self._safe_zip_path(info.filename)
+            if rel is None or info.is_dir():
+                continue
+            entries[rel.as_posix()] = zf.read(info.filename)
+
+        # 结构识别
+        # skills/<name>/...  → 剥离 skills/ 前缀
+        def _strip_skills_prefix(rel: str) -> str:
+            parts = rel.split("/")
+            if parts and parts[0] == "skills":
+                return "/".join(parts[1:])
+            return rel
+
+        # 按顶层目录（或单文件）分组
+        groups: dict[str, dict[str, bytes]] = {}  # name -> {rel_path: bytes}
+        for rel, data in entries.items():
+            stripped = _strip_skills_prefix(rel)
+            parts = stripped.split("/")
+            if len(parts) == 1 and parts[0].endswith(".md"):
+                # 旧式单文件 <name>.md
+                name = parts[0][:-3]
+                groups.setdefault(name, {})[parts[0]] = data
+            elif len(parts) >= 2:
+                name = parts[0]
+                groups.setdefault(name, {})[stripped] = data
+
+        for orig_name, files in groups.items():
+            try:
+                skill_dir_files = self._import_skill_files(orig_name, files)
+                results["imported"] += 1
+                if skill_dir_files.get("renamed"):
+                    results["renamed"] += 1
+            except Exception:
+                results["skipped"] += 1
+        return results
+
+    def import_skills_from_files(self, files: list[tuple[str, bytes]]) -> dict:
+        """从文件列表导入（文件夹上传场景）。
+
+        files: [(相对路径, bytes), ...]，路径形如 <name>/SKILL.md 或 skills/<name>/... 或 <name>.md。
+        返回 {"imported": N, "renamed": M, "skipped": K}
+        """
+        results = {"imported": 0, "renamed": 0, "skipped": 0}
+        entries: dict[str, bytes] = {}
+        for rel, data in files:
+            rel = rel.replace("\\", "/").lstrip("/")
+            p = Path(rel)
+            if p.is_absolute() or ".." in p.parts:
+                continue
+            entries[rel] = data
+
+        groups: dict[str, dict[str, bytes]] = {}
+        for rel, data in entries.items():
+            stripped = rel
+            parts = rel.split("/")
+            if parts and parts[0] == "skills":
+                stripped = "/".join(parts[1:])
+                parts = stripped.split("/")
+            if len(parts) == 1 and parts[0].endswith(".md"):
+                name = parts[0][:-3]
+                groups.setdefault(name, {})[parts[0]] = data
+            elif len(parts) >= 2:
+                name = parts[0]
+                groups.setdefault(name, {})[stripped] = data
+
+        for orig_name, files_map in groups.items():
+            try:
+                info = self._import_skill_files(orig_name, files_map)
+                results["imported"] += 1
+                if info.get("renamed"):
+                    results["renamed"] += 1
+            except Exception:
+                results["skipped"] += 1
+        return results
+
+    def _import_skill_files(self, orig_name: str, files: dict[str, bytes]) -> dict:
+        """把一组文件按 skill 目录格式写入 skills/，并入库。
+
+        files: {相对路径: bytes}，路径可能含顶层目录名（如 "my_skill/SKILL.md"）
+               或已剥离（"SKILL.md"、"scripts/a.py"）。同名自动改名。
+        返回 {"renamed": bool}
+        """
+        target_name = self._unique_name(orig_name)
+        renamed = target_name != orig_name
+
+        # 归一化：剥离各文件路径中与顶层名相同的前缀段
+        norm: dict[str, bytes] = {}
+        for rel, data in files.items():
+            parts = rel.replace("\\", "/").split("/")
+            if parts and parts[0] == orig_name:
+                parts = parts[1:]
+            norm["/".join(parts)] = data
+
+        skill_md = norm.get("SKILL.md")
+        if skill_md is None:
+            for k, v in norm.items():
+                if k.endswith(".md"):
+                    skill_md = v
+                    break
+        if skill_md is None:
+            raise ValueError(f"缺少 SKILL.md: {orig_name}")
+
+        text = skill_md.decode("utf-8", errors="replace")
+        fm, content = _parse_frontmatter(text)
+        title = fm.get("title") or orig_name
+        description = fm.get("description") or ""
+
+        skill_dir = SKILLS_DIR / target_name
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        self._write_skill_md(skill_dir, target_name, title, description, content)
+
+        scripts = []
+        for rel, data in norm.items():
+            if rel == "SKILL.md":
+                continue
+            if rel.endswith(".md") and "/" not in rel:
+                continue  # 旧式单文件本身
+            safe = _safe_script_name(rel)
+            out = skill_dir / safe
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+            scripts.append(safe.replace("\\", "/"))
+
+        with _lock, _conn() as conn:
+            conn.execute(
+                "INSERT INTO skills(name, title, description, content, scripts, enabled, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (target_name, title, description, content,
+                 json.dumps(scripts, ensure_ascii=False),
+                 1, _now(), _now()),
+            )
+        return {"renamed": renamed}
 
 
 # 模块级单例；导入即建表并自动扫描 skills/ 目录

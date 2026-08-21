@@ -50,8 +50,10 @@ def init_db():
                 title TEXT NOT NULL,
                 target TEXT DEFAULT '',
                 status TEXT DEFAULT 'running',  -- running/completed/stopped/failed
-                max_rounds INTEGER DEFAULT 3,
+                max_rounds INTEGER DEFAULT 3,   -- 对话式循环安全上限（默认50由server层决定）
                 current_round INTEGER DEFAULT 0,
+                requirements TEXT DEFAULT '',   -- 用户需求（插话/继续统一持久化，追加式）
+                debate_limit INTEGER DEFAULT 3, -- 指挥官/副官谏言回炉重试上限
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -111,6 +113,17 @@ def init_db():
                 "ALTER TABLE assets ADD COLUMN updated_at TEXT DEFAULT ''"
             )
             conn.execute("UPDATE assets SET updated_at=created_at")
+
+        # 轻量迁移: tasks 表新增 requirements / debate_limit 列（幂等）
+        tcols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "requirements" not in tcols:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN requirements TEXT DEFAULT ''"
+            )
+        if "debate_limit" not in tcols:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN debate_limit INTEGER DEFAULT 3"
+            )
 
 
 # ==================== 项目 ====================
@@ -193,7 +206,7 @@ def get_task(task_id: int) -> Optional[dict]:
 
 
 def update_task(task_id: int, **fields):
-    allowed = {"title", "target", "status", "max_rounds", "current_round"}
+    allowed = {"title", "target", "status", "max_rounds", "current_round", "debate_limit"}
     sets = [f"{k}=?" for k in fields if k in allowed]
     if not sets:
         return
@@ -201,6 +214,32 @@ def update_task(task_id: int, **fields):
     values.append(_now())
     with _lock, _conn() as conn:
         conn.execute(f"UPDATE tasks SET {', '.join(sets)}, updated_at=? WHERE id=?", (*values, task_id))
+
+
+def append_task_requirement(task_id: int, text: str):
+    """向任务的用户需求追加一条（插话/继续统一持久化）。"""
+    text = (text or "").strip()
+    if not text:
+        return
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            "SELECT requirements FROM tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        cur = row["requirements"] or "" if row else ""
+        new = (cur.rstrip() + "\n" + text).strip() if cur.strip() else text
+        conn.execute(
+            "UPDATE tasks SET requirements=?, updated_at=? WHERE id=?",
+            (new, _now(), task_id),
+        )
+
+
+def get_task_requirements(task_id: int) -> str:
+    """读取任务的用户需求（多条以换行分隔）。"""
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            "SELECT requirements FROM tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        return (row["requirements"] or "") if row else ""
 
 
 def delete_task(task_id: int):
@@ -479,3 +518,61 @@ for _name, _desc, _prompt in _BUILTIN_SCENES:
             )
     else:
         create_scene(_name, _desc, _prompt, is_builtin=True)
+
+
+# ==================== 配置迁移（.env → settings 表） ====================
+# 配置唯一权威源改为 DB settings 表；.env 仅作首次引导。
+# 已知配置键白名单（全量 DB 化，含 Agent 角色动态生成键）
+_CONFIG_KEYS = [
+    # 全局模型
+    "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL",
+    # 路径
+    "TOOLS_ROOT_DIR", "LOG_FILE_PATH", "REPORT_FILE_PATH", "UI_LOG_FILE_PATH",
+    # RAG Embedding
+    "EMBEDDING_BASE_URL", "EMBEDDING_API_KEY", "EMBEDDING_MODEL",
+    "RAG_EMBEDDING_ENABLED",
+    # 鉴权 / 调试
+    "AUTH_PASSWORD", "DEBUG_THINK_BUG",
+    # Agent 角色（内置 + 用户自定义）
+    "STRATEGIST_MODEL", "STRATEGIST_API_KEY", "STRATEGIST_BASE_URL",
+    "DEPUTY_MODEL", "DEPUTY_API_KEY", "DEPUTY_BASE_URL",
+    "OPERATOR_MODEL", "OPERATOR_API_KEY", "OPERATOR_BASE_URL",
+    "AUDITOR_MODEL", "AUDITOR_API_KEY", "AUDITOR_BASE_URL",
+    "INSPECTOR_MODEL", "INSPECTOR_API_KEY", "INSPECTOR_BASE_URL",
+    "HTML_REPORTER_MODEL", "HTML_REPORTER_API_KEY", "HTML_REPORTER_BASE_URL",
+]
+
+
+def seed_settings_from_env(env_data: dict | None = None) -> int:
+    """幂等迁移：DB settings 为空时，把 .env 中已知配置键导入 DB。
+
+    返回导入的键数量。env_data 为 None 时自动从项目根 .env 读取。
+    已存在的键不覆盖（DB 优先）。
+    """
+    if env_data is None:
+        env_data = {}
+        env_path = Path(__file__).resolve().parent / ".env"
+        if env_path.exists():
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env_data[k.strip()] = v.strip()
+    imported = 0
+    with _lock, _conn() as conn:
+        for key in _CONFIG_KEYS:
+            val = env_data.get(key)
+            if val is None or not str(val).strip():
+                continue
+            row = conn.execute(
+                "SELECT 1 FROM settings WHERE key=?", (key,)
+            ).fetchone()
+            if row:
+                continue
+            conn.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES(?,?,?)",
+                (key, json.dumps(str(val).strip(), ensure_ascii=False), _now()),
+            )
+            imported += 1
+        conn.commit()
+    return imported

@@ -212,8 +212,9 @@ async function doResume() {
     ElMessage.success('已恢复会话，请在任务控制台点击 START 延续该任务')
     resumeVisible.value = false
     if (res.data.target) appStore.resumeTarget = res.data.target
-    // 携带任务 id：MissionView 点 START 时延续该任务的历史上下文
+    // 携带任务 id 与需求：MissionView 点 START 时延续历史上下文并注入需求
     appStore.resumeTaskId = currentTask.value.id
+    appStore.resumeRequirement = resumeReq.value.trim()
     router.push('/mission')
   } catch (e) {
     /* ignore */

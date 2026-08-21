@@ -15,7 +15,12 @@ import database as db
 TOKEN_TTL = 7 * 24 * 3600  # 7 天
 _PBKDF2_ITER = 200_000
 
-_default_password = os.environ.get("AUTH_PASSWORD", "").strip() or "admin123"
+# AUTH_PASSWORD 从 DB settings 读取（全量 DB 化）；缺省 admin123
+try:
+    _auth_pwd = db.get_setting("AUTH_PASSWORD", "") or ""
+except Exception:
+    _auth_pwd = ""
+_default_password = str(_auth_pwd).strip() or "admin123"
 
 
 def _hash_password(password: str, salt: str) -> str:

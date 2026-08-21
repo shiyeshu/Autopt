@@ -12,6 +12,7 @@ export const appStore = reactive({
   },
   resumeTarget: '',
   resumeTaskId: null, // 历史会话"恢复"携带的任务 id（点开始时延续该任务上下文）
+  resumeRequirement: '', // 历史会话"恢复"输入的需求（随新任务持久化，交指挥官）
   token: localStorage.getItem('autopt-token') || '',
   username: localStorage.getItem('autopt-user') || '',
   // 多任务：任务列表 + 当前聚焦任务

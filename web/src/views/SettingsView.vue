@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <h2>系统设置</h2>
-        <p class="page-desc">修改保存到 .env 文件，重启应用后生效</p>
+        <p class="page-desc">配置保存到数据库，重启应用后生效</p>
       </div>
       <el-button type="primary" :loading="saving" @click="save">
         <el-icon style="margin-right: 4px"><Check /></el-icon>
@@ -24,6 +24,9 @@
           </el-form-item>
           <el-form-item label="全局 Base URL">
             <el-input v-model="env['OPENAI_BASE_URL']" placeholder="https://api.openai.com/v1" />
+          </el-form-item>
+          <el-form-item label="全局模型（未单独配置的 Agent 使用）">
+            <el-input v-model="env['OPENAI_MODEL']" placeholder="如 deepseek-v4-flash / gpt-4o" />
           </el-form-item>
         </div>
 
@@ -74,6 +77,32 @@
           </el-form-item>
         </div>
 
+        <!-- 会话压缩 -->
+        <div class="section-title">
+          <el-icon color="#10b981"><DataAnalysis /></el-icon>
+          会话压缩配置（长任务上下文优化）
+        </div>
+        <el-alert
+          type="info"
+          :closable="false"
+          class="rag-tip"
+          title="长任务中 mission_history 会持续膨胀；超过阈值后把早期轮次压缩为要点摘要（策略/指令/结论首行 + 命令 + 结果摘要），近段轮次保留全文。指挥官仍能通过 mission.log 证据文件获取完整信息。"
+        />
+        <div class="form-grid">
+          <el-form-item label="启用会话压缩">
+            <el-switch
+              v-model="compressEnabled"
+              @change="syncCompressEnv"
+            />
+          </el-form-item>
+          <el-form-item label="最小轮次阈值（总轮次超过此值才压缩）">
+            <el-input-number v-model="compressMinRounds" :min="1" :max="1000" style="width: 100%" @change="syncCompressEnv" />
+          </el-form-item>
+          <el-form-item label="压缩阈值百分比（超过总轮次的此比例后开始压缩旧轮）">
+            <el-input-number v-model="compressThresholdPct" :min="10" :max="90" :step="5" style="width: 100%" @change="syncCompressEnv" />
+          </el-form-item>
+        </div>
+
         <!-- 账号安全 -->
         <div class="section-title">
           <el-icon color="#dc2626"><Lock /></el-icon>
@@ -113,7 +142,7 @@
 
 <script setup>
 import { ref, onActivated } from 'vue'
-import { settingsApi, authApi } from '../api'
+import { settingsApi, authApi, agentApi } from '../api'
 import { appStore } from '../stores/app'
 
 const env = ref({})
@@ -121,14 +150,8 @@ const loading = ref(false)
 const saving = ref(false)
 const username = ref(appStore.username || '')
 
-const agentRoles = [
-  { label: '渗透指挥官', key: 'STRATEGIST' },
-  { label: '副指挥官', key: 'DEPUTY' },
-  { label: '战术执行专家', key: 'OPERATOR' },
-  { label: '执行引擎', key: 'AUDITOR' },
-  { label: '日志摘要专家', key: 'REPORTER' },
-  { label: '报告分析师', key: 'HTML_REPORTER' },
-]
+// Agent 角色动态加载（含内置新角色 + 用户自定义角色）
+const agentRoles = ref([])
 
 const pathFields = [
   { key: 'TOOLS_ROOT_DIR', label: '工具根目录 (aptools)' },
@@ -143,16 +166,52 @@ const ragFields = [
   { key: 'RAG_EMBEDDING_ENABLED', label: '启用开关 (true/false)', placeholder: 'true' },
 ]
 
+// 会话压缩配置（持久化到 DB settings）
+const compressEnabled = ref(true)
+const compressMinRounds = ref(30)
+const compressThresholdPct = ref(60)
+
+function syncCompressEnv() {
+  env.value['COMPRESS_ENABLED'] = compressEnabled.value ? 'true' : 'false'
+  env.value['COMPRESS_MIN_ROUNDS'] = String(compressMinRounds.value || 30)
+  env.value['COMPRESS_THRESHOLD_PCT'] = String(compressThresholdPct.value || 60)
+}
+
 const changePwdVisible = ref(false)
 const pwdForm = ref({ old: '', n1: '', n2: '' })
 
 // 所有需要收集的字段（含每个 Agent 的 MODEL/API_KEY/BASE_URL）
 function allFields() {
-  const fields = ['OPENAI_API_KEY', 'OPENAI_BASE_URL', ...pathFields.map((f) => f.key), ...ragFields.map((f) => f.key)]
-  for (const r of agentRoles) {
+  const fields = [
+    'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_MODEL',
+    ...pathFields.map((f) => f.key),
+    ...ragFields.map((f) => f.key),
+    'COMPRESS_ENABLED', 'COMPRESS_MIN_ROUNDS', 'COMPRESS_THRESHOLD_PCT',
+  ]
+  for (const r of agentRoles.value) {
     fields.push(r.key + '_MODEL', r.key + '_API_KEY', r.key + '_BASE_URL')
   }
   return fields
+}
+
+async function loadAgents() {
+  try {
+    const res = await agentApi.list()
+    // 后端 key 为小写（strategist），环境变量用大写（STRATEGIST_MODEL）
+    agentRoles.value = (res.data || [])
+      .filter((a) => a.enabled !== false)
+      .map((a) => ({ key: String(a.key || '').toUpperCase(), label: a.role || a.key }))
+  } catch (e) {
+    // 拉取失败时回退内置角色，保证设置页可用
+    agentRoles.value = [
+      { key: 'STRATEGIST', label: '渗透指挥官' },
+      { key: 'DEPUTY', label: '副指挥官' },
+      { key: 'OPERATOR', label: '战术执行专家' },
+      { key: 'AUDITOR', label: '执行引擎' },
+      { key: 'INSPECTOR', label: '验证与进度官' },
+      { key: 'HTML_REPORTER', label: '报告分析师' },
+    ]
+  }
 }
 
 async function load() {
@@ -160,6 +219,11 @@ async function load() {
   try {
     const res = await settingsApi.env()
     env.value = res.data
+    // 初始化会话压缩配置（默认: 开启 / 30轮 / 60%）
+    compressEnabled.value = String(env.value['COMPRESS_ENABLED'] ?? 'true').toLowerCase() !== 'false'
+    compressMinRounds.value = Number(env.value['COMPRESS_MIN_ROUNDS'] || 30)
+    compressThresholdPct.value = Number(env.value['COMPRESS_THRESHOLD_PCT'] || 60)
+    syncCompressEnv()
   } finally {
     loading.value = false
   }
@@ -203,6 +267,7 @@ async function changePwd() {
 
 onActivated(async () => {
   load()
+  loadAgents()
   try {
     const res = await authApi.me()
     if (res.data.username) {

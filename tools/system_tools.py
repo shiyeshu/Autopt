@@ -116,3 +116,33 @@ def file_write_tool(filename: str, content: str, overwrite: bool = True) -> str:
         error_msg = f"❌ 写入失败：{str(e)}"
         print(f"[SYSTEM TOOL] {error_msg}")
         return error_msg
+
+
+# ========== Skill 正文读取工具（索引模式下按需取正文） ==========
+class GetSkillContentInput(BaseModel):
+    name: str = Field(..., description="Skill 名称（索引中的名称，如 recon_workflow）")
+
+
+@tool(args_schema=GetSkillContentInput)
+def get_skill_content_tool(name: str) -> str:
+    """获取指定 Skill 的完整正文与脚本路径。指挥官/副官看到技能索引后，需要具体内容时调用本工具。"""
+    try:
+        from skill_manager import skill_manager as _sm
+        s = _sm.get_skill(name)
+        if not s:
+            return f"错误：Skill 不存在: {name}（可用索引中的名称）"
+        parts = [f"【Skill: {s['name']}】"]
+        if s.get("title"):
+            parts.append(f"标题: {s['title']}")
+        if s.get("description"):
+            parts.append(f"简介: {s['description']}")
+        parts.append(s["content"] or "")
+        if s.get("scripts"):
+            parts.append("【附带脚本（可用 execution_tool 以绝对路径调用）】")
+            from pathlib import Path as _P
+            from config import config as _cfg
+            for rel in s["scripts"]:
+                parts.append(str((_cfg.PROJECT_ROOT / "skills" / s["name"] / rel).resolve()))
+        return "\n\n".join(parts)
+    except Exception as e:
+        return f"错误：读取 Skill 失败: {str(e)}"

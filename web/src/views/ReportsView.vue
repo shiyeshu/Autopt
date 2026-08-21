@@ -20,6 +20,10 @@
             查询漏洞
           </el-button>
         </div>
+        <el-button type="primary" plain @click="openAssistant">
+          <el-icon style="margin-right: 4px"><MagicStick /></el-icon>
+          报告助手
+        </el-button>
         <el-button @click="load">
           <el-icon style="margin-right: 4px"><Refresh /></el-icon>
           刷新
@@ -101,12 +105,53 @@
         <pre v-else class="preview-md">{{ previewText }}</pre>
       </div>
     </el-dialog>
+
+    <!-- 报告助手：按场景生成专项报告 -->
+    <el-dialog v-model="assistantVisible" title="报告助手 - 生成专项报告" width="560px">
+      <el-alert
+        type="info"
+        :closable="false"
+        title="基于任务的完整上下文（资产/轮次记录/需求），结合所选场景倾向，生成用于 SRC 提交、企业汇报、攻防复盘等专项用途的 Markdown 报告"
+        style="margin-bottom: 16px"
+      />
+      <el-form label-position="top">
+        <el-form-item label="选择任务" required>
+          <el-select v-model="assistantTaskId" placeholder="选择已完成的任务" filterable style="width: 100%">
+            <el-option
+              v-for="t in taskOptions"
+              :key="t.id"
+              :label="`#${t.id} ${t.title} (${t.target})`"
+              :value="t.id"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="报告倾向场景（来自任务场景，SRC/企业/攻防等）">
+          <el-select v-model="assistantSceneId" placeholder="默认（通用渗透测试报告）" clearable style="width: 100%">
+            <el-option
+              v-for="s in scenes"
+              :key="s.id"
+              :label="`${s.name}${s.description ? ' - ' + s.description : ''}`"
+              :value="s.id"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="补充说明（可选，如平台要求/关注重点）">
+          <el-input v-model="assistantNotes" type="textarea" :rows="3" placeholder="例如: 需附完整复现步骤与漏洞危害评级" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="assistantVisible = false">取消</el-button>
+        <el-button type="primary" :loading="assistantLoading" :disabled="!assistantTaskId" @click="runAssistant">
+          生成专项报告
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, onActivated } from 'vue'
-import { reportApi, vulnApi } from '../api'
+import { reportApi, vulnApi, taskApi, sceneApi } from '../api'
 
 const reports = ref([])
 const loading = ref(false)
@@ -122,6 +167,48 @@ const cveQuery = ref('')
 const cveVisible = ref(false)
 const cveInfo = ref(null)
 const cveLoading = ref(false)
+
+// 报告助手
+const assistantVisible = ref(false)
+const assistantLoading = ref(false)
+const assistantTaskId = ref(null)
+const assistantSceneId = ref(null)
+const assistantNotes = ref('')
+const taskOptions = ref([])
+const scenes = ref([])
+
+async function openAssistant() {
+  assistantVisible.value = true
+  assistantTaskId.value = null
+  assistantSceneId.value = null
+  assistantNotes.value = ''
+  try {
+    const [t, s] = await Promise.all([taskApi.list(), sceneApi.list()])
+    taskOptions.value = t.data || []
+    scenes.value = s.data || []
+  } catch (e) {
+    /* 拦截器已提示 */
+  }
+}
+
+async function runAssistant() {
+  if (!assistantTaskId.value) return
+  assistantLoading.value = true
+  try {
+    const res = await reportApi.assistant(
+      assistantTaskId.value,
+      assistantSceneId.value,
+      assistantNotes.value.trim()
+    )
+    ElMessage.success(`专项报告已生成（场景: ${res.data.scene || '通用'}）`)
+    assistantVisible.value = false
+    await load()
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    assistantLoading.value = false
+  }
+}
 
 async function searchCve() {
   const cve = cveQuery.value.trim()

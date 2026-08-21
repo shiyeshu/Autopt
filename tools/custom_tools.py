@@ -127,8 +127,14 @@ def execution_tool(cmd: str) -> str:
         # 替换为 <th_ink>/</th_ink>，以规避某些模型把工具输出误认为思考标签。
         # 根因是早期 prompt 模拟过 <think> 标签；现 prompt 已不再模拟，
         # 且 reasoning_content 已单独提取，故默认关闭以保持工具输出真实（渗透证据保真）。
-        # 如仍需防御目标站点 HTML 中的 <think> 字符串，可设 DEBUG_THINK_BUG=true 开启。
-        if os.getenv("DEBUG_THINK_BUG", "false").lower() == "true":
+        # 如仍需防御目标站点 HTML 中的 <think> 字符串，可在设置页开启 DEBUG_THINK_BUG=true。
+        _debug_think = "false"
+        try:
+            import database as _db
+            _debug_think = str(_db.get_setting("DEBUG_THINK_BUG", "false") or "false").lower()
+        except Exception:
+            _debug_think = os.getenv("DEBUG_THINK_BUG", "false").lower()
+        if _debug_think == "true":
             stdout_text = stdout_text.replace("<think", "<th_ink").replace("</think>", "</th_ink>")
             stderr_text = stderr_text.replace("<think", "<th_ink").replace("</think>", "</th_ink>")
 

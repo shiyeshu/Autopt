@@ -106,6 +106,7 @@ import {
   Folder,
   Clock,
   Document,
+  ChatDotRound,
   Setting,
   UserFilled,
   Collection,
@@ -133,14 +134,15 @@ function toggleSidebar() {
 const navItems = [
   { path: '/', label: '仪表盘', icon: Odometer },
   { path: '/mission', label: '任务控制台', icon: Monitor },
-  { path: '/scenes', label: '任务场景', icon: Flag },
-  { path: '/projects', label: '项目与资产', icon: Folder },
   { path: '/history', label: '历史会话', icon: Clock },
   { path: '/reports', label: '报告中心', icon: Document },
-  { path: '/settings', label: '系统设置', icon: Setting },
-  { path: '/agents', label: 'Agent 管理', icon: UserFilled },
+  { path: '/consult', label: '任务咨询', icon: ChatDotRound },
+  { path: '/scenes', label: '任务场景', icon: Flag },
+  { path: '/projects', label: '项目与资产', icon: Folder },
   { path: '/skills', label: 'Skills 技能', icon: Collection },
   { path: '/rag', label: 'RAG 知识库', icon: Reading },
+  { path: '/agents', label: 'Agent 管理', icon: UserFilled },
+  { path: '/settings', label: '系统设置', icon: Setting },
 ]
 
 const currentTitle = computed(() => route.meta?.title || 'AutoPT')

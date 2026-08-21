@@ -1,6 +1,5 @@
 # report_template.py - HTML 报告模板（CSS 单一来源）
-# html_reporter_node 与调试预览共用同一份 CSS，改样式只改这里。
-# 注意: build_preview_html 为 DEBUG-ONLY 调试功能，后续删除。
+# html_reporter_node 使用本文件 CSS，改样式只改这里。
 
 REPORT_CSS = """
 :root {
@@ -315,16 +314,3 @@ username=admin' OR '1'='1'--&amp;password=anything
 </main>
 <footer class="footer">AutoPT 自动生成 · 2026-08-19 16:05</footer>
 """
-
-
-def build_preview_html() -> str:
-    """DEBUG-ONLY: 组装完整示例报告 HTML（调试样式用，后续删除）。"""
-    return (
-        "<!DOCTYPE html>\n<html lang='zh-CN'><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        "<title>报告样式预览</title><style>"
-        + REPORT_CSS
-        + "</style></head><body><div class='container'>"
-        + SAMPLE_BODY
-        + "</div></body></html>"
-    )

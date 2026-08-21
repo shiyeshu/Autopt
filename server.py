@@ -242,6 +242,37 @@ def _merge_trace_lines(lines: list) -> list:
     return merged
 
 
+def _build_round_history(cur_round: int, round_state: dict) -> str:
+    """本轮完整四件套（策略/需求/命令/结果）+ 验证结论全文 → 追加进 mission_history。
+
+    不摘要、不截断：指挥官与报告 agent 需要完整信息掌握全局。
+    """
+    parts = [f"\n===== Round {cur_round} 完整记录 ====="]
+    if round_state.get("strategy"):
+        parts.append(f"[指挥官策略]\n{round_state['strategy']}")
+    if round_state.get("deputy_requirement"):
+        parts.append(f"[副官校验后指令]\n{round_state['deputy_requirement']}")
+    if round_state.get("operator_command"):
+        parts.append(f"[执行命令]\n{round_state['operator_command']}")
+    if round_state.get("execution_result"):
+        parts.append(f"[执行结果]\n{str(round_state['execution_result'])}")
+    if round_state.get("inspector_report"):
+        parts.append(f"[验证与进度官结论]\n{round_state['inspector_report']}")
+    parts.append(f"===== Round {cur_round} 结束 =====\n")
+    return "\n".join(parts)
+
+
+def _get_compress_config() -> dict:
+    """读取会话压缩配置（DB settings，默认: 最小轮次30 / 阈值60% / 开启）。"""
+    try:
+        enabled = str(db.get_setting("COMPRESS_ENABLED", "true")).lower() in ("1", "true", "yes", "on")
+        min_rounds = int(db.get_setting("COMPRESS_MIN_ROUNDS", 30) or 30)
+        threshold_pct = float(db.get_setting("COMPRESS_THRESHOLD_PCT", 60) or 60)
+    except Exception:
+        enabled, min_rounds, threshold_pct = True, 30, 60.0
+    return {"enabled": enabled, "min_rounds": min_rounds, "threshold_pct": threshold_pct}
+
+
 def _load_resume_context(task_id) -> dict:
     """加载历史任务上下文，供续跑任务注入（初始 mission_history + 轮次基准）。
 
@@ -275,7 +306,7 @@ class MissionWorker:
     """单个任务的执行器（独立日志文件、状态、停止事件，支持并发）。"""
 
     def __init__(self, task_id, target, max_rounds, project_id, ui_log_path,
-                 core_log_path, resume_ctx, scene_prompt, task_dir):
+                 core_log_path, resume_ctx, scene_prompt, task_dir, debate_limit=3):
         self.task_id = task_id
         self.target = target
         self.max_rounds = int(max_rounds)
@@ -285,6 +316,7 @@ class MissionWorker:
         self.resume_ctx = resume_ctx
         self.scene_prompt = scene_prompt
         self.task_dir = task_dir
+        self.debate_limit = int(debate_limit or 3)
         self.thread = None
         self.running = False
         self.status = "idle"  # idle / running / stopping / completed / failed
@@ -326,6 +358,73 @@ class MissionWorker:
         except Exception:
             pass
 
+    def _finalize_report(self, mission_history, round_state, target, task_id, project_id):
+        """报告阶段：唯一节点 html_reporter 基于完整上下文 + 用户需求生成 MD + HTML。
+
+        指挥官全程在摘要链中，最后一轮决策（含"进入总结"）已随 mission_history 传入。
+        """
+        if self.stop_event.is_set():
+            self._write_log("[ERROR] ⏹ 任务已停止，跳过报告生成（可稍后继续）")
+            return
+        try:
+            user_reqs = db.get_task_requirements(task_id) or ""
+        except Exception:
+            user_reqs = ""
+        self._write_log("[AGENT] 📊 生成报告...")
+
+        # 问题3: 生成带时间戳的报告文件名
+        report_md_path, report_html_path = config.get_timestamped_report_paths(target)
+        self._write_log(f"[INFO] 📄 报告将保存为: {os.path.basename(report_md_path)}")
+
+        report_state = {
+            "target": target,
+            "mission_history": mission_history,
+            "user_requirements": user_reqs,
+            "strategy": round_state.get("strategy", "") or "",
+            "deputy_requirement": round_state.get("deputy_requirement", "") or "",
+            "operator_command": round_state.get("operator_command", "") or "",
+            "execution_result": round_state.get("execution_result", "") or "",
+            "inspector_report": round_state.get("inspector_report", "") or "",
+            "final_report": "",
+            "final_html": "",
+            "report_md_path": report_md_path,
+            "report_html_path": report_html_path,
+        }
+
+        reporting_graph = getattr(self, "_reporting_graph", None)
+        if reporting_graph is None:
+            reporting_graph = create_reporting_graph()
+        reporting_graph.invoke(report_state)
+
+        self._write_log("🎉 任务完成！")
+        self.status = "completed"
+        self._notify()
+
+        # 报告生成阶段也会调用工具，补提一次资产
+        try:
+            from task_logging import take_tool_results as _tt
+            _extract_assets_from_tool_results(
+                project_id, task_id, _tt(task_id)
+            )
+        except Exception:
+            pass
+
+        if os.path.exists(report_md_path):
+            self.current_report["md"] = report_md_path
+            self._write_log(f"[RESULT] ✅ MD 报告已生成: {os.path.basename(report_md_path)}")
+
+        if os.path.exists(report_html_path):
+            self.current_report["html"] = report_html_path
+            self._write_log(f"[RESULT] ✅ HTML 报告已生成: {os.path.basename(report_html_path)}")
+
+        # 漏洞情报补充: 扫描报告中的 CVE，自动查询神龙漏洞库并追加附录
+        try:
+            _enrich_report_with_cve(report_md_path, report_html_path)
+            if os.path.exists(report_md_path):
+                self._write_log("📚 已补充漏洞情报附录（神龙漏洞库）")
+        except Exception:
+            pass
+
     def stop(self) -> bool:
         """请求停止本任务：置位停止事件 + 终止本任务子进程（不影响其他任务）。"""
         if self.running:
@@ -364,6 +463,7 @@ class MissionWorker:
 
             assault_graph = create_assault_graph()
             reporting_graph = create_reporting_graph()
+            self._reporting_graph = reporting_graph
 
             # 续跑: 初始 mission_history 注入历史任务上下文，轮次从历史接续
             resume_ctx = self.resume_ctx or {"history": "", "round_base": 0}
@@ -375,24 +475,43 @@ class MissionWorker:
             last_signature = ""
             repeat_count = 0
             no_progress_count = 0
+            round_state: dict = {}
 
-            for i in range(1, max_rounds + 1):
-                # 架构4: 停止检查（per-task）
-                if self.stop_event.is_set():
-                    self._write_log("[ERROR] ⏹ 用户请求停止，终止任务")
-                    break
+            # 会话压缩配置（DB settings；旧轮压缩、近轮全文）
+            compress_cfg = _get_compress_config()
 
+            # 对话式循环：安全上限 max_rounds（用户可设置），用户随时可停止；
+            # 指挥官可判断收尾提前结束；停止后可继续（resume）
+            i = 0
+            while not self.stop_event.is_set() and i < max_rounds:
+                i += 1
                 cur_round = round_base + i
                 self.current_round = cur_round
                 self._write_log(f"🔥 Round {cur_round}/{total_rounds} 开始")
+                # 每轮广播 mission 事件（前端状态栏 x/xx 轮次计数实时更新）
+                self._notify()
+
+                # 每轮读取最新用户需求（插话/继续持久化，strategist 只认这一来源）
+                try:
+                    user_reqs = db.get_task_requirements(task_id) or ""
+                except Exception:
+                    user_reqs = ""
 
                 state = {
                     "target": target,
                     "mission_history": mission_history,
+                    "user_requirements": user_reqs,
+                    "max_debate": self.debate_limit,
+                    "current_round": cur_round,
+                    "total_rounds": total_rounds,
                     "strategy": "",
                     "deputy_requirement": "",
+                    "deputy_verdict": "",
+                    "deputy_advice": "",
+                    "debate_count": 0,
                     "operator_command": "",
                     "execution_result": "",
+                    "inspector_report": "",
                     "final_report": "",
                     "final_html": "",
                 }
@@ -436,13 +555,50 @@ class MissionWorker:
                     self._write_log("⚠️ 检测到连续多轮无输出，已注入系统提示")
                     no_progress_count = 0
 
-                # 跨轮累积: 把本轮执行结果摘要追加进 mission_history（不设总长上限）
-                if round_state.get("execution_result"):
-                    result_summary = str(round_state["execution_result"]).strip()
-                    if result_summary and result_summary != "无输出":
-                        mission_history += (
-                            f"\n[Round {cur_round} 执行结果]\n{result_summary[:2000]}"
-                        )
+                # 指挥官收尾判断：strategist 明确建议收尾时提前结束循环
+                if any(k in strategy_text for k in ("建议收尾", "收尾总结", "任务完成", "结束任务", "进入总结")):
+                    self._write_log("🎯 指挥官判断任务已达收尾条件，提前结束循环")
+                    mission_history += (
+                        f"\n[Round {cur_round} 指挥官收尾决策]\n{strategy_text}"
+                    )
+                    # 完整记录本轮产出后跳出（报告由循环外统一生成一次，避免重复）
+                    mission_history += _build_round_history(cur_round, round_state)
+                    break
+
+                # 跨轮累积: 本轮完整四件套全文追加进 mission_history（不摘要不截断）
+                mission_history += _build_round_history(cur_round, round_state)
+
+                # 会话压缩：总轮次超过最小阈值 且 当前轮次超过百分比阈值时，
+                # 用 LLM（compressor 角色）把早期轮次压缩为保留重点的摘要（近 40% 轮次保留全文）。
+                # 只压缩一次（_compressed_rounds 记录已压缩轮次数），失败时保留原文。
+                if (
+                    compress_cfg["enabled"]
+                    and total_rounds > compress_cfg["min_rounds"]
+                    and cur_round > total_rounds * compress_cfg["threshold_pct"] / 100.0
+                    and not getattr(self, "_compressed_rounds", 0)
+                ):
+                    compress_until = int(total_rounds * (1 - compress_cfg["threshold_pct"] / 100.0))
+                    blocks = re.split(r"(?m)(?=^===== Round \d+ )", mission_history)
+                    old_blocks, new_parts = [], []
+                    for blk in blocks:
+                        m = re.match(r"^===== Round (\d+) ", blk.strip())
+                        if m and int(m.group(1)) <= compress_until and "完整记录" in blk:
+                            old_blocks.append(blk)
+                        else:
+                            new_parts.append(blk)
+                    if old_blocks:
+                        self._write_log(f"🗜️ 会话压缩: 调用压缩专家提炼前 {len(old_blocks)} 轮重点...")
+                        import agents as _agents
+                        summary = _agents.summarize_history("".join(old_blocks))
+                        if summary:
+                            mission_history = (
+                                "\n【已压缩的历史轮次（由压缩专家提炼重点，完整记录见 mission.log）】\n"
+                                + summary
+                                + "\n"
+                                + "".join(new_parts)
+                            )
+                            self._compressed_rounds = len(old_blocks)
+                            self._write_log(f"✅ 会话压缩完成: {len(old_blocks)} 轮 → 重点摘要")
 
                 # 模块5(修复): 每轮保存完整上下文到历史
                 try:
@@ -485,58 +641,13 @@ class MissionWorker:
 
                 self._write_log(f"[RESULT] ✅ Round {cur_round} 完成")
 
-            if self.stop_event.is_set():
-                self._write_log("[ERROR] ⏹ 任务已停止，跳过报告生成")
-            else:
-                self._write_log("[AGENT] 📊 生成报告...")
-
-                # 问题3: 生成带时间戳的报告文件名
-                report_md_path, report_html_path = config.get_timestamped_report_paths(target)
-                self._write_log(f"[INFO] 📄 报告将保存为: {os.path.basename(report_md_path)}")
-
-                report_state = {
-                    "target": target,
-                    "mission_history": "",
-                    "strategy": "",
-                    "deputy_requirement": "",
-                    "operator_command": "",
-                    "execution_result": "",
-                    "final_report": "",
-                    "final_html": "",
-                    "report_md_path": report_md_path,
-                    "report_html_path": report_html_path,
-                }
-
-                report_state = reporting_graph.invoke(report_state)
-
-                self._write_log("🎉 任务完成！")
-                self.status = "completed"
-                self._notify()
-
-                # 报告生成阶段也会调用工具，补提一次资产
-                try:
-                    from task_logging import take_tool_results as _tt
-                    _extract_assets_from_tool_results(
-                        project_id, task_id, _tt(task_id)
-                    )
-                except Exception:
-                    pass
-
-                if os.path.exists(report_md_path):
-                    self.current_report["md"] = report_md_path
-                    self._write_log(f"[RESULT] ✅ MD 报告已生成: {os.path.basename(report_md_path)}")
-
-                if os.path.exists(report_html_path):
-                    self.current_report["html"] = report_html_path
-                    self._write_log(f"[RESULT] ✅ HTML 报告已生成: {os.path.basename(report_html_path)}")
-
-                # 漏洞情报补充: 扫描报告中的 CVE，自动查询神龙漏洞库并追加附录
-                try:
-                    _enrich_report_with_cve(report_md_path, report_html_path)
-                    if os.path.exists(report_md_path):
-                        self._write_log("📚 已补充漏洞情报附录（神龙漏洞库）")
-                except Exception:
-                    pass
+            # 循环正常结束（达安全上限或用户停止）→ 生成报告
+            if not self.stop_event.is_set() and i >= max_rounds:
+                self._write_log(f"[INFO] ⏱️ 已达安全上限 {max_rounds} 轮，进入报告阶段")
+            self._finalize_report(
+                mission_history, round_state,
+                target, task_id, project_id
+            )
 
         except Exception as e:
             self.last_error = str(e)
@@ -581,8 +692,9 @@ class MissionManager:
         with self._lock:
             return self._workers.get(task_id)
 
-    def start(self, target: str, max_rounds: int, poll_interval: float,
-              project_id=None, task_title: str = "", resume_task_id=None, scene_id=None):
+    def start(self, target: str, max_rounds: int,
+              project_id=None, task_title: str = "", resume_task_id=None, scene_id=None,
+              requirement: str = "", debate_limit: int = 3):
         target = (target or "").strip()
         if not target:
             raise ValueError("目标不能为空")
@@ -603,10 +715,16 @@ class MissionManager:
                 scene_prompt = _sc.get("prompt") or ""
                 scene_name = _sc.get("name") or ""
 
-        # 模块3/5: 创建任务记录
+        # 模块3/5: 创建任务记录（max_rounds=对话式循环安全上限，debate_limit=谏言上限）
+        try:
+            debate_limit = max(0, int(debate_limit))
+        except Exception:
+            debate_limit = 3
         task_id = db.create_task(project_id, task_title or target, target, max_rounds=int(max_rounds))
         try:
-            db.add_message(task_id, "user", f"目标: {target}，最大轮次: {max_rounds}")
+            db.add_message(task_id, "user", f"目标: {target}，安全上限: {max_rounds} 轮")
+            if debate_limit:
+                db.update_task(task_id, debate_limit=debate_limit)
         except Exception:
             pass
 
@@ -638,12 +756,34 @@ class MissionManager:
                     f.write(f"最大轮次数: {max_rounds}\n")
                     f.write("=" * 80 + "\n\n")
 
+        # 启动即注入的用户需求（续跑/新任务通用）：持久化 + 写日志标记
+        # 续跑时先继承原任务的完整需求链，再追加本次需求
+        if resume_task_id:
+            try:
+                old_reqs = db.get_task_requirements(resume_task_id)
+                if old_reqs.strip():
+                    for line in old_reqs.splitlines():
+                        line = line.strip()
+                        if line:
+                            db.append_task_requirement(task_id, line)
+            except Exception:
+                pass
+        if (requirement or "").strip():
+            try:
+                db.append_task_requirement(task_id, f"【用户插话】{requirement.strip()}")
+                with file_write_lock:
+                    with open(core_log_path, "a", encoding="utf-8") as f:
+                        f.write(f"\n[USER INTERRUPT] 用户插话: {requirement.strip()}\n")
+            except Exception:
+                pass
+
         # 续跑: 加载历史任务上下文
         resume_ctx = _load_resume_context(resume_task_id)
 
         worker = MissionWorker(
             task_id, target, max_rounds, project_id,
             ui_log_path, core_log_path, resume_ctx, scene_prompt, str(task_dir),
+            debate_limit=debate_limit,
         )
         worker.running = True
         worker.status = "running"
@@ -779,12 +919,19 @@ def _bearer_token(request: Request) -> str:
 # ---------- 请求体模型 ----------
 class MissionStartReq(BaseModel):
     target: str
-    max_rounds: int = 3
-    poll_interval: float = 2.0
+    max_rounds: int = 50        # 对话式循环安全上限（用户可设置，防死循环兜底）
     project_id: int | None = None
     task_title: str = ""
     resume_task_id: int | None = None
     scene_id: int | None = None
+    requirement: str = ""       # 启动时注入的用户需求（续跑/新任务通用）
+    debate_limit: int = 3       # 指挥官/副官谏言回炉重试上限（用户可设置）
+
+
+class TaskInputReq(BaseModel):
+    """统一用户输入：运行中=插话；已停止=继续（恢复+追加需求）。"""
+    content: str = ""
+    rounds: int | None = None   # 继续时可选指定轮次（安全上限），None=用任务原上限
 
 
 class InterruptReq(BaseModel):
@@ -854,6 +1001,16 @@ class RagSearchReq(BaseModel):
 
 class ReportsDeleteReq(BaseModel):
     names: list[str] = []
+
+
+class ReportAssistantReq(BaseModel):
+    task_id: int
+    scene_id: int | None = None   # 场景（报告倾向种类，来自 scenes 表）
+    extra_notes: str = ""         # 用户补充说明
+
+
+class ConsultAskReq(BaseModel):
+    question: str = ""
 
 
 # ---------- 健康检查 / 概览 ----------
@@ -934,11 +1091,12 @@ def mission_start(req: MissionStartReq):
         result = mission_manager.start(
             target=req.target,
             max_rounds=req.max_rounds,
-            poll_interval=req.poll_interval,
             project_id=req.project_id,
             task_title=req.task_title,
             resume_task_id=req.resume_task_id,
             scene_id=req.scene_id,
+            requirement=req.requirement,
+            debate_limit=req.debate_limit,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -954,13 +1112,59 @@ def mission_stop(task_id: int | None = None):
 
 
 @app.post("/api/interrupt")
-def interrupt(req: InterruptReq):
-    text = (req.text or "").strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="请输入要插入的需求")
-    import agents as _agents
-    _agents.add_interrupt_request(text)
-    return {"ok": True}
+def interrupt(req: InterruptReq, task_id: int | None = None):
+    """兼容壳：插话统一走 /api/tasks/{id}/input。"""
+    if not task_id:
+        raise HTTPException(status_code=400, detail="请指定任务")
+    return task_input(task_id, TaskInputReq(content=req.text))
+
+
+@app.post("/api/tasks/{task_id}/input")
+def task_input(task_id: int, req: TaskInputReq):
+    """统一用户输入：运行中=插话（追加需求）；已停止=继续（恢复+追加需求）。"""
+    content = (req.content or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="请输入内容")
+    t = db.get_task(task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    worker = mission_manager._get(task_id)
+    if worker and worker.running:
+        # 运行中 → 插话：持久化需求 + mission.log 标记（strategist 每轮读 DB 可见）
+        try:
+            db.append_task_requirement(task_id, f"【用户插话】{content}")
+        except Exception:
+            pass
+        try:
+            with file_write_lock:
+                os.makedirs(os.path.dirname(worker.core_log_path) or ".", exist_ok=True)
+                with open(worker.core_log_path, "a", encoding="utf-8") as f:
+                    f.write(f"\n[USER INTERRUPT] 用户插话: {content}\n")
+        except Exception:
+            pass
+        return {"ok": True, "mode": "interrupt", "task_id": task_id}
+
+    # 已停止/无运行 worker → 继续：以原任务为基底续跑，携带需求
+    target = (t.get("target") or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="原任务无目标，无法继续")
+    max_rounds = int(req.rounds or t.get("max_rounds") or 50)
+    try:
+        debate_limit = int(t.get("debate_limit") or 3)
+    except Exception:
+        debate_limit = 3
+    now_ts = datetime.now().strftime("%H:%M:%S")
+    result = mission_manager.start(
+        target=target,
+        max_rounds=max_rounds,
+        project_id=t.get("project_id"),
+        task_title=f"{t.get('title') or target}（续） {now_ts}",
+        resume_task_id=task_id,
+        requirement=content,
+        debate_limit=debate_limit,
+    )
+    return {"ok": True, "mode": "continue", "task": result}
 
 
 def mission_status() -> dict:
@@ -1059,14 +1263,6 @@ def logs_clear():
     return {"ok": True}
 
 
-# ---------- DEBUG-ONLY: 报告样式预览（临时调试用，后续删除） ----------
-@app.get("/api/debug/report-preview")
-def debug_report_preview():
-    """返回内置示例报告 HTML，用于调试报告样式（不依赖 LLM、不耗 token）。"""
-    from report_template import build_preview_html
-    return Response(content=build_preview_html(), media_type="text/html; charset=utf-8")
-
-
 # ---------- 方案D: WebSocket 实时日志推送 ----------
 @app.websocket("/ws/logs")
 async def ws_logs(websocket: WebSocket):
@@ -1162,13 +1358,15 @@ def delete_task(task_id: int):
 
 @app.post("/api/tasks/{task_id}/resume")
 def resume_task(task_id: int, req: ResumeReq):
-    """恢复会话：插话需求写入队列，前端跳回任务页并预填目标。"""
+    """恢复会话（兼容壳）：需求写入任务持久化，前端跳回任务页并预填目标。"""
     t = db.get_task(task_id)
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
-    import agents as _agents
     if req.requirement.strip():
-        _agents.add_interrupt_request(req.requirement.strip())
+        try:
+            db.append_task_requirement(task_id, f"【用户插话】{req.requirement.strip()}")
+        except Exception:
+            pass
     target = req.target.strip() or t.get("target", "")
     return {"ok": True, "target": target}
 
@@ -1370,7 +1568,7 @@ def _fetch_cve_detail(cve: str) -> dict | None:
         "cvss_vector": d.get("cvss_vector"),
         "cwe": cwe,
         "published_at": d.get("published_at"),
-        "shenlong_url": f"https://cve.imfht.com/cve/{cve}",
+        "shenlong_url": f"https://cve.imfht.com/detail/{cve}",
         "avd_url": f"https://avd.aliyun.com/detail?id=AVD-{cve.replace('CVE-', '')}",
     }
 
@@ -1456,17 +1654,126 @@ def vuln_lookup(cve: str):
     return d
 
 
-# ---------- 设置（.env 编辑） ----------
+# ---------- 报告助手 / 任务咨询（独立功能角色） ----------
+def _build_task_context(task_id: int, max_chars: int = 60000) -> str:
+    """组装指定任务的完整上下文：任务信息 + 资产 + 轮次记录 + 用户需求 + mission.log 尾部。
+
+    数据源全部来自持久化（DB + 文件），任何历史任务都可用。
+    """
+    parts = []
+    try:
+        t = db.get_task(task_id)
+        if t:
+            parts.append(
+                f"【任务信息】\n目标: {t.get('target')} 标题: {t.get('title')} "
+                f"状态: {t.get('status')} 轮次: {t.get('current_round')}/{t.get('max_rounds')}"
+            )
+    except Exception:
+        pass
+    try:
+        reqs = db.get_task_requirements(task_id)
+        if reqs.strip():
+            parts.append(f"【用户需求】\n{reqs.strip()}")
+    except Exception:
+        pass
+    try:
+        assets = db.list_assets_by_task(task_id)
+        if assets:
+            asset_lines = []
+            for a in assets:
+                asset_lines.append(f"- {a.get('asset_type')}: {a.get('value')}"
+                                   + (f" ({a.get('detail', '')[:80]})" if a.get("detail") else ""))
+            parts.append("【资产清单】\n" + "\n".join(asset_lines))
+    except Exception:
+        pass
+    try:
+        msgs = db.list_messages(task_id)
+        if msgs:
+            msg_lines = []
+            for m in msgs:
+                role = m.get("role", "")
+                content = str(m.get("content", "") or "")
+                agent = m.get("agent_name", "") or ""
+                round_no = m.get("round", 0)
+                if role == "assistant" and content.strip():
+                    msg_lines.append(f"[Round {round_no}]\n{content.strip()}")
+                elif role == "trace" and content.strip():
+                    msg_lines.append(f"[Round {round_no} 思考/回复]\n{content.strip()}")
+                elif role == "user" and content.strip():
+                    msg_lines.append(f"[用户]\n{content.strip()}")
+            if msg_lines:
+                parts.append("【轮次记录】\n" + "\n\n".join(msg_lines))
+    except Exception:
+        pass
+    # mission.log 尾部（证据细节，per-task 文件 logs/mission_{id}.log）
+    try:
+        log_path = PROJECT_ROOT / "logs" / f"mission_{task_id}.log"
+        if os.path.exists(log_path):
+            with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 15000))
+                tail = f.read()
+            if tail.strip():
+                parts.append("【mission.log 尾部】\n" + tail[-15000:])
+    except Exception:
+        pass
+    text = "\n\n".join(parts)
+    return text[-max_chars:] if len(text) > max_chars else text
+
+
+@app.post("/api/reports/assistant")
+def report_assistant(req: ReportAssistantReq):
+    """专项报告助手：按场景倾向生成 Markdown 专项报告（SRC 提交/企业汇报/攻防复盘等）。"""
+    t = db.get_task(req.task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    scene = db.get_scene(req.scene_id) if req.scene_id else None
+    scene_name = scene.get("name", "通用") if scene else "通用"
+    scene_desc = scene.get("description", "") if scene else ""
+    scene_prompt = scene.get("prompt", "") if scene else ""
+
+    context = _build_task_context(req.task_id)
+    import agents as _agents
+    report_md = _agents.generate_special_report(
+        context, scene_name, scene_desc, scene_prompt, req.extra_notes or ""
+    )
+    if not report_md:
+        raise HTTPException(status_code=502, detail="报告生成失败（LLM 无返回或出错）")
+
+    # 写入 reports 目录（带场景标记）
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", scene_name)[:20] or "general"
+    safe_target = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(t.get("target") or ""))[:40] or "target"
+    reports_dir = PROJECT_ROOT / "reports"
+    reports_dir.mkdir(exist_ok=True)
+    md_path = reports_dir / f"special_{safe}_{ts}_{safe_target}.md"
+    md_path.write_text(report_md, encoding="utf-8")
+    return {"ok": True, "path": str(md_path), "name": md_path.name, "scene": scene_name}
+
+
+@app.post("/api/consult/{task_id}/ask")
+def consult_ask(task_id: int, req: ConsultAskReq):
+    """任务咨询：基于指定任务上下文回答问题（一次性返回）。"""
+    question = (req.question or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="请输入问题")
+    t = db.get_task(task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    context = _build_task_context(task_id)
+    import agents as _agents
+    answer = _agents.consultant_answer(question, context)
+    return {"ok": True, "task_id": task_id, "question": question, "answer": answer}
+
+
+# ---------- 设置（DB settings 表，配置已全量 DB 化） ----------
 def _read_env() -> dict:
-    env_data = {}
-    env_path = PROJECT_ROOT / ".env"
-    if env_path.exists():
-        for line in env_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                env_data[k.strip()] = v.strip()
-    return env_data
+    """读取全部配置（来自 DB settings 表）。"""
+    try:
+        return db.all_settings()
+    except Exception:
+        return {}
 
 
 @app.get("/api/settings/env")
@@ -1476,24 +1783,18 @@ def get_env():
 
 @app.post("/api/settings/env")
 def save_env(req: EnvSaveReq):
-    env_path = PROJECT_ROOT / ".env"
-    lines = []
-    if env_path.exists():
-        lines = env_path.read_text(encoding="utf-8").splitlines()
+    """写入 DB settings 表（不再写 .env 文件）。重启后生效。"""
+    saved = []
     for key, val in (req.updates or {}).items():
         key = str(key).strip()
         if not key:
             continue
-        found = False
-        for i, line in enumerate(lines):
-            if line.strip().startswith(f"{key}="):
-                lines[i] = f"{key}={val}"
-                found = True
-                break
-        if not found:
-            lines.append(f"{key}={val}")
-    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {"ok": True, "saved": list((req.updates or {}).keys())}
+        try:
+            db.set_setting(key, str(val or "").strip())
+            saved.append(key)
+        except Exception:
+            pass
+    return {"ok": True, "saved": saved}
 
 
 # ---------- Agent 管理 ----------
@@ -1615,6 +1916,37 @@ def scan_skills():
     """重新扫描 skills/ 目录（新放置的 SKILL.md 立即生效，无需重启）。"""
     skill_manager.skill_manager.scan_skills_dir()
     return {"ok": True}
+
+
+@app.post("/api/skills/import")
+async def import_skills(
+    file: UploadFile | None = File(default=None),
+    files: list[UploadFile] = File(default=[]),
+):
+    """导入 Skill（zip 压缩包 或 文件夹多文件上传）。
+
+    - file: 单个 zip 压缩包（兼容 <name>/SKILL.md、skills/<name>/SKILL.md、<name>.md）
+    - files: 文件夹选择上传（相对路径在 filename 中携带，如 "my_skill/SKILL.md"）
+    同名不覆盖：自动创建 原名+随机后缀。
+    """
+    try:
+        mgr = skill_manager.skill_manager
+        if file is not None and file.filename:
+            data = await file.read()
+            if not data:
+                raise HTTPException(status_code=400, detail="zip 文件为空")
+            result = mgr.import_skills_from_zip(data)
+        elif files:
+            items = []
+            for f in files or []:
+                if f.filename:
+                    items.append((f.filename, await f.read()))
+            result = mgr.import_skills_from_files(items)
+        else:
+            raise HTTPException(status_code=400, detail="请上传 zip 压缩包或选择文件夹")
+        return {"ok": True, **result}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.delete("/api/skills/{name}")

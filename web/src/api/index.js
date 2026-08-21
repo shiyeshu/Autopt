@@ -83,8 +83,18 @@ export const missionApi = {
     // 所有任务状态（任务列表：运行中 + 最近任务）
     return api.get('/missions', { silent: true })
   },
-  interrupt(text) {
-    return api.post('/interrupt', { text })
+  // 统一用户输入：运行中=插话；已停止=继续（恢复+追加需求）
+  taskInput(taskId, content, rounds) {
+    return api.post(`/tasks/${taskId}/input`, {
+      content,
+      ...(rounds ? { rounds } : {}),
+    })
+  },
+  interrupt(text, taskId) {
+    // 兼容壳：旧调用转统一机制
+    return api.post('/interrupt', { text }, {
+      params: taskId ? { task_id: taskId } : {},
+    })
   },
   pollLogs(position, size, metaOnly, taskId) {
     return api.get('/logs/poll', {
@@ -155,6 +165,21 @@ export const reportApi = {
   },
   exportUrl(name, format) {
     return withToken(`/api/reports/export?name=${encodeURIComponent(name)}&format=${format}`)
+  },
+  // 专项报告助手（按场景倾向生成 Markdown 专项报告）
+  assistant(taskId, sceneId, extraNotes) {
+    return api.post('/reports/assistant', {
+      task_id: taskId,
+      scene_id: sceneId || null,
+      extra_notes: extraNotes || '',
+    })
+  },
+}
+
+// ==================== 任务咨询（独立功能） ====================
+export const consultApi = {
+  ask(taskId, question) {
+    return api.post(`/consult/${taskId}/ask`, { question })
   },
 }
 
@@ -234,6 +259,18 @@ export const skillApi = {
   },
   scan() {
     return api.post('/skills/scan')
+  },
+  // 导入 zip 压缩包
+  importZip(file) {
+    const fd = new FormData()
+    fd.append('file', file)
+    return api.post('/skills/import', fd)
+  },
+  // 导入文件夹（多文件，filename 携带相对路径）
+  importFolder(fileList) {
+    const fd = new FormData()
+    for (const f of fileList) fd.append('files', f, f.webkitRelativePath || f.name)
+    return api.post('/skills/import', fd)
   },
   remove(name) {
     return api.delete(`/skills/${name}`)
