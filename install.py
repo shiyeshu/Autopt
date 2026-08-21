@@ -167,19 +167,20 @@ def install_deps(py: str):
 # 3. 数据库初始化 + 配置迁移
 # ---------------------------------------------------------------------------
 def init_database(py: str):
-    """初始化数据库：建表 + .env 迁移 + 默认 admin 用户。"""
+    """初始化数据库：建表 + .env 迁移 + 默认 admin 用户 + 内置场景 + Agent 角色。"""
     info("初始化数据库...")
     code = (
         "import database as db;"
         "db.init_db();"
         "n = db.seed_settings_from_env();"
-        "print('SEEDED', n)"
+        "import agent_manager;"
+        "print('SEEDED', n, 'AGENTS', len(agent_manager.agent_manager.list_agents()))"
     )
     r = subprocess.run([py, "-c", code], cwd=str(PROJECT_ROOT))
     if r.returncode != 0:
         log("数据库初始化失败", YELLOW)
         sys.exit(1)
-    ok("数据库初始化完成（含 .env 配置迁移）")
+    ok("数据库初始化完成（含 .env 配置迁移、内置场景与 Agent 角色）")
 
 
 # ---------------------------------------------------------------------------

@@ -60,6 +60,9 @@ export const authApi = {
   changePassword(oldPassword, newPassword) {
     return api.post('/auth/password', { old_password: oldPassword, new_password: newPassword })
   },
+  changeUsername(password, newUsername) {
+    return api.post('/auth/username', { password, new_username: newUsername })
+  },
 }
 
 // ==================== 任务 / 日志 ====================

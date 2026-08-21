@@ -81,5 +81,21 @@ class AuthManager:
         db.update_user_password(username, _hash_password(new_password, salt), salt)
         return True
 
+    def change_username(self, username: str, password: str, new_username: str) -> str | None:
+        """修改用户名（需校验密码）；成功返回新用户名，失败返回 None。"""
+        if not self.verify_login(username, password):
+            return None
+        new_username = (new_username or "").strip()
+        if not new_username or new_username == username:
+            return None
+        if not db.update_username(username, new_username):
+            return None
+        # 使该用户所有 token 失效（改名后需重新登录）
+        with self._lock:
+            expired = [t for t, (u, _) in self._tokens.items() if u == username]
+            for t in expired:
+                self._tokens.pop(t, None)
+        return new_username
+
 
 auth_manager = AuthManager()

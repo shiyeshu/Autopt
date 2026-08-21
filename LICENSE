@@ -1,0 +1,42 @@
+MIT License
+
+Copyright (c) 2026 AutoPT Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+安全使用条款 (Safety and Usage Terms)
+
+AutoPT 是一款自动化渗透测试工具，属于双用途（dual-use）安全技术。
+使用本软件即表示您同意：
+
+1. **授权边界**：您只能对您拥有或获得明确书面授权的系统进行测试。
+   未授权测试可能违反当地法律法规。
+
+2. **责任自负**：因使用、误用或滥用本软件造成的任何直接或间接损失，
+   包括但不限于数据损坏、系统故障、法律责任，均由使用者自行承担，
+   与项目贡献者无关。
+
+3. **禁止恶意用途**：禁止将本软件用于破坏、勒索、未授权入侵或其他
+   非法活动。
+
+4. **遵守法律**：您有责任了解并遵守您所在司法辖区的相关法律。
+
+如果您不同意以上条款，请不要使用或分发本软件。

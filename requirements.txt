@@ -1,12 +1,16 @@
-nicegui==3.7.1
-fastapi==0.141.1
-uvicorn==0.52.3
-python-multipart==0.0.32
-pywin32==310
-langchain==1.2.9
-langchain-core==1.2.9
-langchain-openai==1.1.8
-langgraph==1.0.8
-python-dotenv==1.2.1
-pydantic==2.12.5
-PyYAML==6.0.3
+# AutoPT 依赖（下限版本；避免锁死导致其他 Python 版本安装失败）
+# 兼容 Python 3.9+（langchain 1.x / langgraph 1.x 要求 >=3.9）
+fastapi>=0.111.0
+uvicorn>=0.29.0
+python-multipart>=0.0.9
+python-dotenv>=1.0.0
+pydantic>=2.7.0
+PyYAML>=6.0
+langchain>=1.0.0
+langchain-core>=1.0.0
+langchain-openai>=1.0.0
+langgraph>=1.0.0
+# Windows 专用（Job Object 沙箱）；非 Windows 环境自动跳过
+pywin32>=306; sys_platform == "win32"
+# NiceGUI 仅遗留 gui_app.py 使用（新前端为 Vue，可不装）
+# nicegui>=3.0.0

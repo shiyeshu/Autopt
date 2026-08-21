@@ -53,3 +53,6 @@ logs/
 
 # env backups
 .env.bak_*
+
+# release builds
+dist_release/

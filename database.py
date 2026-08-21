@@ -432,6 +432,20 @@ def update_user_password(username: str, password_hash: str, salt: str):
         )
 
 
+def update_username(old_username: str, new_username: str) -> bool:
+    """修改用户名；新用户名已存在返回 False。"""
+    with _lock, _conn() as conn:
+        try:
+            cur = conn.execute(
+                "UPDATE users SET username=? WHERE username=?",
+                (new_username, old_username),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        except sqlite3.IntegrityError:
+            return False
+
+
 # 初始化
 init_db()
 

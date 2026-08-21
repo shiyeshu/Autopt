@@ -115,9 +115,41 @@
           <el-form-item label="修改密码">
             <el-button @click="changePwdVisible = true">修改密码</el-button>
           </el-form-item>
+          <el-form-item label="修改用户名">
+            <el-button @click="changeNameVisible = true">修改用户名</el-button>
+          </el-form-item>
         </div>
       </el-form>
     </el-card>
+
+    <!-- 修改用户名 -->
+    <el-dialog v-model="changeNameVisible" title="修改用户名" width="400px">
+      <el-alert
+        type="warning"
+        :closable="false"
+        title="修改成功后需要重新登录"
+        style="margin-bottom: 12px"
+      />
+      <el-form label-position="top">
+        <el-form-item label="当前密码" required>
+          <el-input v-model="nameForm.password" type="password" show-password />
+        </el-form-item>
+        <el-form-item label="新用户名" required>
+          <el-input v-model="nameForm.newUsername" placeholder="新的登录用户名" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="changeNameVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :disabled="!nameForm.password || !nameForm.newUsername.trim()"
+          :loading="nameSaving"
+          @click="changeName"
+        >
+          确认修改
+        </el-button>
+      </template>
+    </el-dialog>
 
     <!-- 修改密码 -->
     <el-dialog v-model="changePwdVisible" title="修改密码" width="400px">
@@ -179,6 +211,9 @@ function syncCompressEnv() {
 
 const changePwdVisible = ref(false)
 const pwdForm = ref({ old: '', n1: '', n2: '' })
+const changeNameVisible = ref(false)
+const nameForm = ref({ password: '', newUsername: '' })
+const nameSaving = ref(false)
 
 // 所有需要收集的字段（含每个 Agent 的 MODEL/API_KEY/BASE_URL）
 function allFields() {
@@ -262,6 +297,27 @@ async function changePwd() {
     pwdForm.value = { old: '', n1: '', n2: '' }
   } catch (e) {
     /* 拦截器已提示 */
+  }
+}
+
+async function changeName() {
+  if (!nameForm.value.newUsername.trim()) {
+    ElMessage.warning('请输入新用户名')
+    return
+  }
+  nameSaving.value = true
+  try {
+    const res = await authApi.changeUsername(nameForm.value.password, nameForm.value.newUsername.trim())
+    ElMessage.success(`用户名已修改为 ${res.data.username}，请重新登录`)
+    changeNameVisible.value = false
+    nameForm.value = { password: '', newUsername: '' }
+    // 清 token 跳登录页（改名后旧 token 已失效）
+    appStore.clearAuth()
+    window.location.href = '/login'
+  } catch (e) {
+    /* 拦截器已提示 */
+  } finally {
+    nameSaving.value = false
   }
 }
 

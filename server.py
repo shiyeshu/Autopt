@@ -1030,6 +1030,11 @@ class ChangePwdReq(BaseModel):
     new_password: str
 
 
+class ChangeUsernameReq(BaseModel):
+    password: str
+    new_username: str
+
+
 @app.post("/api/auth/login")
 def login(req: LoginReq):
     if not auth_manager.verify_login(req.username, req.password):
@@ -1062,6 +1067,18 @@ def change_password(request: Request, req: ChangePwdReq):
     if not auth_manager.change_password(username, req.old_password, req.new_password):
         raise HTTPException(status_code=400, detail="旧密码错误")
     return {"ok": True}
+
+
+@app.post("/api/auth/username")
+def change_username(request: Request, req: ChangeUsernameReq):
+    """修改用户名（需校验当前密码）；成功后当前 token 失效，需重新登录。"""
+    username = auth_manager.validate(_bearer_token(request))
+    if not username:
+        raise HTTPException(status_code=401, detail="未登录或登录已过期")
+    new_username = auth_manager.change_username(username, req.password, req.new_username)
+    if not new_username:
+        raise HTTPException(status_code=400, detail="修改失败：密码错误或用户名已存在")
+    return {"ok": True, "username": new_username}
 
 
 @app.get("/api/overview")
