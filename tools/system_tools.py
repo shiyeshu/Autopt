@@ -131,6 +131,9 @@ def get_skill_content_tool(name: str) -> str:
         s = _sm.get_skill(name)
         if not s:
             return f"错误：Skill 不存在: {name}（可用索引中的名称）"
+        # 未激活的 skill 不进入索引/加载（激活开关在 Skill 管理页操作）
+        if not s.get("enabled"):
+            return f"提示：Skill「{name}」当前未激活，不会加载进上下文；请在 Skill 管理页激活后再调用。"
         parts = [f"【Skill: {s['name']}】"]
         if s.get("title"):
             parts.append(f"标题: {s['title']}")

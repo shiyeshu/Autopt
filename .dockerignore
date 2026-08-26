@@ -1,0 +1,31 @@
+# ---- 运行时/环境：不进入镜像 ----
+.git
+.gitignore
+.env
+venv/
+__pycache__/
+*.pyc
+*.log
+mission.log
+ui_mission.log
+data/
+logs/
+reports/
+task_workspace/
+dist_release/
+images/
+console_response.txt
+*.db
+
+# ---- npm 前端依赖（dist 是构建产物，保留）----
+web/node_modules/
+web/.vite/
+.npm-cache/
+
+# ---- Windows 版安全工具（.exe）不随 Linux 镜像分发 ----
+aptools/
+
+# ---- 测试/临时 ----
+mission.log
+ui_mission.log
+.tmp/

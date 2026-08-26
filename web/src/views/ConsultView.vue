@@ -18,10 +18,21 @@
             </el-button>
           </div>
         </template>
-        <div v-loading="taskLoading" class="task-list">
+        <el-input
+          v-model="searchKw"
+          class="task-search"
+          placeholder="搜索标题 / 目标 / 状态"
+          clearable
+        >
+          <template #prefix>
+            <el-icon><Search /></el-icon>
+          </template>
+        </el-input>
+        <div ref="taskListRef" v-loading="taskLoading" class="task-list" @scroll="onTaskListScroll">
           <el-empty v-if="!taskLoading && !tasks.length" description="暂无任务" :image-size="50" />
+          <el-empty v-else-if="!taskLoading && !filteredTasks.length" description="未找到匹配任务" :image-size="50" />
           <div
-            v-for="t in tasks"
+            v-for="t in filteredTasks"
             :key="t.id"
             class="task-item"
             :class="{ active: selectedTask && selectedTask.id === t.id }"
@@ -33,6 +44,14 @@
               <span class="mono task-target">{{ t.target }}</span>
               <span class="task-round">R{{ t.current_round || 0 }}/{{ t.max_rounds || 0 }}</span>
             </div>
+          </div>
+          <div v-if="!taskLoading && matchedTotal > 0" class="task-hint">
+            <template v-if="visibleCount < matchedTotal">
+              已加载 {{ filteredTasks.length }} / 共 {{ matchedTotal }} 条，滚动加载更多
+            </template>
+            <template v-else>
+              已全部加载，共 {{ matchedTotal }} 条
+            </template>
           </div>
         </div>
       </el-card>
@@ -93,7 +112,7 @@
 </template>
 
 <script setup>
-import { ref, nextTick, onActivated } from 'vue'
+import { ref, computed, watch, nextTick, onActivated } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { taskApi, consultApi } from '../api'
@@ -113,6 +132,44 @@ const messages = ref([])
 const question = ref('')
 const asking = ref(false)
 const chatBodyRef = ref(null)
+
+const MAX_TASKS = 50
+const searchKw = ref('')
+
+function matchTask(t, kw) {
+  return [t.title, t.target, t.status].some((f) => f && String(f).toLowerCase().includes(kw))
+}
+
+// ---- 滚动加载更多：初始显示 MAX_TASKS 条，触底每次追加 PAGE_STEP 条 ----
+const PAGE_STEP = 50
+const visibleCount = ref(MAX_TASKS)
+const taskListRef = ref(null)
+
+const allMatched = computed(() => {
+  const kw = searchKw.value.trim().toLowerCase()
+  return kw ? tasks.value.filter((t) => matchTask(t, kw)) : tasks.value
+})
+
+const matchedTotal = computed(() => allMatched.value.length)
+
+const filteredTasks = computed(() => allMatched.value.slice(0, visibleCount.value))
+
+function onTaskListScroll() {
+  const el = taskListRef.value
+  if (!el) return
+  // 距底部 40px 内且还有未加载数据 → 追加一页
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 40 && visibleCount.value < matchedTotal.value) {
+    visibleCount.value += PAGE_STEP
+  }
+}
+
+// 搜索关键词变化时：重置加载数量并回到列表顶部
+watch(searchKw, () => {
+  visibleCount.value = MAX_TASKS
+  nextTick(() => {
+    if (taskListRef.value) taskListRef.value.scrollTop = 0
+  })
+})
 
 function statusText(s) {
   return { running: '运行中', completed: '已完成', stopped: '已停止', failed: '失败' }[s] || s
@@ -217,9 +274,19 @@ onActivated(loadTasks)
   font-weight: 700;
 }
 
+.task-search {
+  margin-bottom: 10px;
+  flex-shrink: 0;
+}
 .task-list {
   overflow-y: auto;
   flex: 1;
+}
+.task-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  padding: 4px 2px;
+  line-height: 1.5;
 }
 .task-item {
   padding: 10px 12px;

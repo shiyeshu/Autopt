@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <h2>RAG 知识库</h2>
-        <p class="page-desc">从历史会话选择任务收录经验，后续任务自动检索注入，提升 Agent 能力</p>
+        <p class="page-desc">从历史会话收录经验，任务自动检索注入；支持手动收录与检索验证</p>
       </div>
       <div class="head-actions">
         <el-upload
@@ -60,142 +60,210 @@
       </div>
     </el-card>
 
-    <!-- 从历史会话收录 -->
-    <el-card shadow="never" class="block-card">
-      <template #header>
-        <div class="block-title">从历史会话收录（推荐）</div>
-      </template>
-      <el-empty v-if="!taskLoading && tasks.length === 0" description="暂无历史任务，请先执行任务" :image-size="60" />
-      <el-table :data="pagedTasks" v-loading="taskLoading" size="small">
-        <el-table-column prop="title" label="任务" min-width="200" show-overflow-tooltip />
-        <el-table-column prop="target" label="目标" min-width="160" show-overflow-tooltip>
-          <template #default="{ row }">
-            <span class="mono">{{ row.target }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="状态" width="90">
-          <template #default="{ row }">
-            <el-tag :type="statusTag(row.status)" size="small" effect="light">
-              {{ statusText(row.status) }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="created_at" label="时间" width="160" />
-        <el-table-column label="操作" width="220" fixed="right">
-          <template #default="{ row }">
-            <div class="op-btns">
-              <el-button text size="small" @click="showMsgs(row)">
-                <el-icon><View /></el-icon>
-                详情
-              </el-button>
-              <el-button text size="small" type="success" @click="collect(row)">
-                <el-icon><CirclePlus /></el-icon>
-                收录
-              </el-button>
-              <el-button text size="small" type="danger" @click="removeTask(row)">
-                <el-icon><Delete /></el-icon>
-                删除
-              </el-button>
-            </div>
-          </template>
-        </el-table-column>
-      </el-table>
-      <div v-if="tasks.length > pageSize" class="task-pager">
-        <el-pagination
-          layout="prev, pager, next, sizes, total"
-          :total="tasks.length"
-          v-model:current-page="taskPage"
-          v-model:page-size="pageSize"
-          :page-sizes="[10, 20, 50]"
-          background
-          small
-        />
-      </div>
-    </el-card>
-
-    <div class="two-col">
-      <!-- 手动收录 -->
-      <el-card shadow="never" class="block-card">
-        <template #header>
-          <div class="block-title">手动收录知识（补充）</div>
-        </template>
-        <el-form label-position="top">
-          <el-form-item label="标题">
-            <el-input v-model="manual.title" placeholder="例如: sqlmap 常用绕过技巧" />
-          </el-form-item>
-          <el-form-item label="分类">
-            <el-select v-model="manual.category" style="width: 100%">
+    <!-- 功能 Tab：知识条目 / 收录 / 检索 -->
+    <el-card shadow="never" class="tab-card">
+      <el-tabs v-model="activeRagTab">
+        <!-- ===== Tab 1: 知识条目（已收录） ===== -->
+        <el-tab-pane label="知识条目" name="entries">
+          <div class="tab-title-row">
+            <span class="block-title">已收录知识条目（{{ entries.length }}）</span>
+            <el-select
+              v-model="entryFilter"
+              clearable
+              placeholder="按分类筛选"
+              size="small"
+              style="width: 160px"
+              @change="loadEntries"
+            >
               <el-option v-for="c in categories" :key="c" :label="c" :value="c" />
             </el-select>
-          </el-form-item>
-          <el-form-item label="内容">
-            <el-input v-model="manual.content" type="textarea" :rows="4" />
-          </el-form-item>
-          <el-button type="primary" :disabled="!manual.title.trim() || !manual.content.trim()" @click="addManual">
-            <el-icon style="margin-right: 4px"><CirclePlus /></el-icon>
-            收录
-          </el-button>
-        </el-form>
-      </el-card>
-
-      <!-- 测试检索 -->
-      <el-card shadow="never" class="block-card">
-        <template #header>
-          <div class="block-title">测试检索</div>
-        </template>
-        <div class="search-box">
-          <el-input v-model="query" placeholder="查询关键词，例如: dirsearch 使用" @keyup.enter="doSearch" />
-          <el-button type="primary" @click="doSearch">
-            <el-icon style="margin-right: 4px"><Search /></el-icon>
-            检索
-          </el-button>
-        </div>
-        <div class="results" v-loading="searching">
-          <div v-for="(r, i) in results" :key="i" class="result-item">
-            <div class="result-title">
-              <el-tag size="small" effect="plain">{{ r.category }}</el-tag>
-              <span class="rt-name">{{ r.title }}</span>
-            </div>
-            <div class="result-content">{{ preview(r.content, 200) }}</div>
           </div>
-          <el-empty v-if="!searching && searched && results.length === 0" description="无结果" :image-size="50" />
-        </div>
-      </el-card>
-    </div>
+          <el-empty v-if="!entryLoading && entries.length === 0" description="暂无知识条目" :image-size="60" />
+          <template v-else>
+            <div class="table-toolbar">
+              <div class="toolbar-left">
+                <span v-if="selectedEntries.length" class="sel-count">已选 {{ selectedEntries.length }} 项</span>
+              </div>
+              <div class="toolbar-right">
+                <el-button
+                  size="small"
+                  type="danger"
+                  plain
+                  :disabled="!selectedEntries.length"
+                  @click="batchRemoveEntries"
+                >
+                  <el-icon style="margin-right: 4px"><Delete /></el-icon>
+                  批量删除
+                </el-button>
+              </div>
+            </div>
 
-    <!-- 知识条目列表 -->
-    <el-card shadow="never" class="block-card">
-      <template #header>
-        <div class="block-title">
-          知识条目（{{ entries.length }}）
-          <el-select
-            v-model="entryFilter"
-            clearable
-            placeholder="按分类筛选"
-            size="small"
-            style="width: 160px; margin-left: 12px"
-            @change="loadEntries"
-          >
-            <el-option v-for="c in categories" :key="c" :label="c" :value="c" />
-          </el-select>
-        </div>
-      </template>
-      <el-empty v-if="!entryLoading && entries.length === 0" description="暂无知识条目" :image-size="60" />
-      <div class="entry-list">
-        <div v-for="e in entries" :key="e.id" class="entry-item">
-          <div class="entry-head">
-            <el-tag size="small" effect="plain" :type="catType(e.category)">
-              {{ e.category }}
-            </el-tag>
-            <span class="entry-title">{{ e.title }}</span>
-            <span class="entry-time">{{ e.created_at }}</span>
-            <el-button text type="danger" size="small" @click="removeEntry(e)">
-              <el-icon><Delete /></el-icon>
+            <el-table
+              :data="pagedEntries"
+              v-loading="entryLoading"
+              size="default"
+              @selection-change="handleEntrySelChange"
+            >
+              <el-table-column type="selection" width="44" />
+              <el-table-column label="分类" width="90">
+                <template #default="{ row }">
+                  <el-tag size="small" effect="light" :type="catType(row.category)">
+                    {{ row.category }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="标题" min-width="180" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span class="entry-title-cell">{{ row.title }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="简介" min-width="240" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span class="entry-preview">{{ preview(row.content, 80) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="收录来源" min-width="170" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span v-if="row.source_task_title" class="src-task">{{ row.source_task_title }}</span>
+                  <span v-else class="muted">手动收录 · {{ preview(row.title, 20) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="created_at" label="时间" width="170" />
+              <el-table-column label="操作" width="150" fixed="right">
+                <template #default="{ row }">
+                  <el-button text size="small" @click="viewEntry(row)">
+                    <el-icon><View /></el-icon>
+                    查看
+                  </el-button>
+                  <el-button text type="danger" size="small" @click="removeEntry(row)">
+                    <el-icon><Delete /></el-icon>
+                    删除
+                  </el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+
+            <!-- 分页（知识条目） -->
+            <div class="entry-pager" v-if="filteredEntries.length > entryPageSize">
+              <el-pagination
+                background
+                layout="total, sizes, prev, pager, next"
+                :total="filteredEntries.length"
+                v-model:current-page="entryPage"
+                v-model:page-size="entryPageSize"
+                :page-sizes="[10, 20, 50]"
+                @size-change="entryPage = 1"
+              />
+            </div>
+          </template>
+        </el-tab-pane>
+
+        <!-- ===== Tab 2: 收录 ===== -->
+        <el-tab-pane label="收录" name="collect">
+          <div class="collect-grid">
+            <!-- 从历史会话收录 -->
+            <div>
+              <div class="tab-title-row">
+                <span class="block-title">从历史会话收录（推荐）</span>
+              </div>
+              <el-empty v-if="!taskLoading && tasks.length === 0" description="暂无历史任务，请先执行任务" :image-size="60" />
+              <el-table :data="pagedTasks" v-loading="taskLoading" size="small">
+                <el-table-column prop="title" label="任务" min-width="200" show-overflow-tooltip />
+                <el-table-column prop="target" label="目标" min-width="160" show-overflow-tooltip>
+                  <template #default="{ row }">
+                    <span class="mono">{{ row.target }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="状态" width="90">
+                  <template #default="{ row }">
+                    <el-tag :type="statusTag(row.status)" size="small" effect="light">
+                      {{ statusText(row.status) }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="created_at" label="时间" width="160" />
+                <el-table-column label="操作" width="220" fixed="right">
+                  <template #default="{ row }">
+                    <div class="op-btns">
+                      <el-button text size="small" @click="showMsgs(row)">
+                        <el-icon><View /></el-icon>
+                        详情
+                      </el-button>
+                      <el-button text size="small" type="success" @click="collect(row)">
+                        <el-icon><CirclePlus /></el-icon>
+                        收录
+                      </el-button>
+                      <el-button text size="small" type="danger" @click="removeTask(row)">
+                        <el-icon><Delete /></el-icon>
+                        删除
+                      </el-button>
+                    </div>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div v-if="tasks.length > pageSize" class="task-pager">
+                <el-pagination
+                  layout="prev, pager, next, sizes, total"
+                  :total="tasks.length"
+                  v-model:current-page="taskPage"
+                  v-model:page-size="pageSize"
+                  :page-sizes="[10, 20, 50]"
+                  background
+                  small
+                />
+              </div>
+            </div>
+
+            <!-- 手动收录 -->
+            <div>
+              <div class="tab-title-row">
+                <span class="block-title">手动收录知识（补充）</span>
+              </div>
+              <el-form label-position="top">
+                <el-form-item label="标题">
+                  <el-input v-model="manual.title" placeholder="例如: sqlmap 常用绕过技巧" />
+                </el-form-item>
+                <el-form-item label="分类">
+                  <el-select v-model="manual.category" style="width: 100%">
+                    <el-option v-for="c in categories" :key="c" :label="c" :value="c" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item label="内容">
+                  <el-input v-model="manual.content" type="textarea" :rows="4" />
+                </el-form-item>
+                <el-button type="primary" :disabled="!manual.title.trim() || !manual.content.trim()" @click="addManual">
+                  <el-icon style="margin-right: 4px"><CirclePlus /></el-icon>
+                  收录
+                </el-button>
+              </el-form>
+            </div>
+          </div>
+        </el-tab-pane>
+
+        <!-- ===== Tab 3: 检索 ===== -->
+        <el-tab-pane label="检索" name="search">
+          <div class="tab-title-row">
+            <span class="block-title">测试检索</span>
+          </div>
+          <div class="search-box">
+            <el-input v-model="query" placeholder="查询关键词，例如: dirsearch 使用" @keyup.enter="doSearch" />
+            <el-button type="primary" @click="doSearch">
+              <el-icon style="margin-right: 4px"><Search /></el-icon>
+              检索
             </el-button>
           </div>
-          <div class="entry-content">{{ preview(e.content, 160) }}</div>
-        </div>
-      </div>
+          <div class="results" v-loading="searching">
+            <div v-for="(r, i) in results" :key="i" class="result-item">
+              <div class="result-title">
+                <el-tag size="small" effect="plain">{{ r.category }}</el-tag>
+                <span class="rt-name">{{ r.title }}</span>
+              </div>
+              <div class="result-content">{{ preview(r.content, 200) }}</div>
+            </div>
+            <el-empty v-if="!searching && searched && results.length === 0" description="无结果" :image-size="50" />
+          </div>
+        </el-tab-pane>
+      </el-tabs>
     </el-card>
 
     <!-- 任务消息查看 -->
@@ -218,6 +286,18 @@
         </div>
       </el-scrollbar>
     </el-dialog>
+
+    <!-- 知识条目内容查看 -->
+    <el-dialog v-model="entryViewVisible" :title="`知识内容 - ${currentEntry?.title || ''}`" width="640px" top="8vh">
+      <div class="entry-dialog-head">
+        <el-tag size="small" effect="plain" :type="catType(currentEntry?.category)">
+          {{ currentEntry?.category }}
+        </el-tag>
+        <span class="entry-dialog-title">{{ currentEntry?.title }}</span>
+        <span class="muted" v-if="currentEntry?.created_at">{{ currentEntry.created_at }}</span>
+      </div>
+      <pre class="msg-content">{{ currentEntry?.content }}</pre>
+    </el-dialog>
   </div>
 </template>
 
@@ -226,6 +306,8 @@ import { ref, computed, onActivated } from 'vue'
 import { ragApi, taskApi } from '../api'
 
 const categories = ['strategy', 'tool', 'vuln', 'target', 'lesson', 'general']
+// 功能 Tab：知识条目 / 收录 / 检索
+const activeRagTab = ref('entries')
 
 const ragStatus = ref({ loading: true, enabled: false, ok: false, config: {}, error: '' })
 const rebuilding = ref(false)
@@ -251,6 +333,50 @@ const searched = ref(false)
 const entries = ref([])
 const entryFilter = ref('')
 const entryLoading = ref(false)
+
+// 知识条目分页：entryFilter 过滤（服务端）→ 切片
+const entryPage = ref(1)
+const entryPageSize = ref(20)
+
+const filteredEntries = computed(() => entries.value)
+
+const pagedEntries = computed(() => {
+  const start = (entryPage.value - 1) * entryPageSize.value
+  return filteredEntries.value.slice(start, start + entryPageSize.value)
+})
+
+// 知识条目多选 + 批量删除
+const selectedEntries = ref([])
+
+function handleEntrySelChange(rows) {
+  selectedEntries.value = rows
+}
+
+async function batchRemoveEntries() {
+  if (!selectedEntries.value.length) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除选中的 ${selectedEntries.value.length} 条知识条目？`,
+      '批量删除条目',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    )
+    await ragApi.batchRemoveEntries(selectedEntries.value.map((e) => e.id))
+    ElMessage.success('已删除所选条目')
+    selectedEntries.value = []
+    await loadEntries()
+  } catch (e) {
+    /* 取消或失败 */
+  }
+}
+
+// 查看知识条目内容
+const entryViewVisible = ref(false)
+const currentEntry = ref(null)
+
+function viewEntry(e) {
+  currentEntry.value = e
+  entryViewVisible.value = true
+}
 
 const msgsVisible = ref(false)
 const currentTask = ref(null)
@@ -300,6 +426,9 @@ async function loadEntries() {
   try {
     const res = await ragApi.entries(entryFilter.value || undefined)
     entries.value = res.data
+    // 删除/筛选后修正页码（防止停留在空页）
+    const maxPage = Math.max(1, Math.ceil(entries.value.length / entryPageSize.value))
+    if (entryPage.value > maxPage) entryPage.value = maxPage
   } finally {
     entryLoading.value = false
   }
@@ -441,8 +570,11 @@ onActivated(async () => {
 }
 
 .status-card,
-.block-card {
+.tab-card {
   border-radius: 10px;
+}
+.tab-card :deep(.el-tabs__header) {
+  margin-bottom: 12px;
 }
 .status-row {
   display: flex;
@@ -475,6 +607,28 @@ onActivated(async () => {
   font-size: 12px;
 }
 
+.tab-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+/* 收录 tab：历史会话 / 手动收录 两栏 */
+.collect-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px;
+  align-items: start;
+}
+@media (max-width: 1100px) {
+  .collect-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* 历史会话操作按钮：水平对齐、等宽 */
 .op-btns {
   display: flex;
@@ -498,21 +652,11 @@ onActivated(async () => {
   font-weight: 700;
 }
 
-.two-col {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-}
-@media (max-width: 1100px) {
-  .two-col {
-    grid-template-columns: 1fr;
-  }
-}
-
 .search-box {
   display: flex;
   gap: 8px;
   margin-bottom: 12px;
+  max-width: 640px;
 }
 .results {
   display: flex;
@@ -540,38 +684,59 @@ onActivated(async () => {
   color: var(--el-text-color-regular);
 }
 
-.entry-list {
+/* 知识条目表格 */
+.table-toolbar {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
 }
-.entry-item {
-  padding: 10px 12px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
+.toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
 }
-.entry-head {
+.toolbar-right {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.entry-title {
+.sel-count {
+  font-size: 12px;
+  color: var(--el-color-primary);
   font-weight: 600;
-  font-size: 13.5px;
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
-.entry-time {
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
+.entry-pager {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--el-border-color-lighter);
 }
-.entry-content {
+.entry-title-cell {
+  font-weight: 600;
+}
+.entry-preview {
   font-size: 12px;
   color: var(--el-text-color-regular);
-  margin-top: 6px;
+}
+.src-task {
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+}
+.entry-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.entry-dialog-title {
+  font-weight: 700;
+  font-size: 15px;
 }
 
 .msg-list {

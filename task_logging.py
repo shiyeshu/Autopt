@@ -2,6 +2,8 @@
 # 多任务并发下，每个任务的 worker 线程设置自己的日志路径 / 场景提示 / 停止事件，
 # write_ui_log / execution_tool 等通过本模块读取当前线程配置。
 # 独立模块避免 agents <-> tools 循环导入。
+import os
+import signal
 import threading
 
 _local = threading.local()
@@ -69,12 +71,22 @@ def unregister_proc(proc, task_id=None):
 
 
 def terminate_task_procs(task_id):
-    """终止指定任务的所有子进程（单任务停止用）。"""
+    """终止指定任务的所有子进程（单任务停止用）。
+
+    Windows: 依赖 Job Object（security.py）树杀；这里对注册的 Popen 逐个子进程兜底。
+    Linux: 命令以独立进程组运行（start_new_session），按进程组终止整个子进程树。
+    """
     with _lock:
         procs = list(_procs_by_task.get(task_id, ()))
         _procs_by_task.pop(task_id, None)
     for p in procs:
         try:
+            if os.name != "nt" and p.poll() is None:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                    continue
+                except Exception:
+                    pass
             p.terminate()
         except Exception:
             try:

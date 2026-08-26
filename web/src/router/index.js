@@ -9,7 +9,11 @@ const routes = [
   { path: '/history', name: 'history', component: () => import('../views/HistoryView.vue'), meta: { title: '历史会话' } },
   { path: '/reports', name: 'reports', component: () => import('../views/ReportsView.vue'), meta: { title: '报告中心' } },
   { path: '/consult', name: 'consult', component: () => import('../views/ConsultView.vue'), meta: { title: '任务咨询' } },
-  { path: '/settings', name: 'settings', component: () => import('../views/SettingsView.vue'), meta: { title: '系统设置' } },
+  // 系统设置拆分为三个独立页面（旧 /settings 兼容跳转）
+  { path: '/settings', redirect: '/settings/model' },
+  { path: '/settings/model', name: 'settings-model', component: () => import('../views/SettingsModelView.vue'), meta: { title: '模型配置' } },
+  { path: '/settings/external', name: 'settings-external', component: () => import('../views/SettingsExternalView.vue'), meta: { title: '外部调用' } },
+  { path: '/settings/account', name: 'settings-account', component: () => import('../views/SettingsAccountView.vue'), meta: { title: '账号安全' } },
   { path: '/agents', name: 'agents', component: () => import('../views/AgentsView.vue'), meta: { title: 'Agent 管理' } },
   { path: '/skills', name: 'skills', component: () => import('../views/SkillsView.vue'), meta: { title: 'Skills 技能' } },
   { path: '/rag', name: 'rag', component: () => import('../views/RagView.vue'), meta: { title: 'RAG 知识库' } },

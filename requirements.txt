@@ -10,6 +10,8 @@ langchain>=1.0.0
 langchain-core>=1.0.0
 langchain-openai>=1.0.0
 langgraph>=1.0.0
+# MCP Server（/mcp 外部调用；缺失时 server.py 优雅降级，仅 /mcp 不可用）
+mcp>=2.0
 # Windows 专用（Job Object 沙箱）；非 Windows 环境自动跳过
 pywin32>=306; sys_platform == "win32"
 # NiceGUI 仅遗留 gui_app.py 使用（新前端为 Vue，可不装）

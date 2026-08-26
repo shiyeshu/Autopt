@@ -101,6 +101,27 @@ def init_db():
                 salt TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,               -- 用途标识：如 jenkins-prod
+                key_hash TEXT NOT NULL UNIQUE,    -- sha256(完整 key)，不存明文
+                prefix TEXT NOT NULL,             -- "apt_" + 8 位，仅用于后台展示识别
+                scopes TEXT DEFAULT 'mission',    -- mission/report/consult/cve/read（逗号分隔）
+                created_by TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                last_used_at TEXT DEFAULT '',
+                enabled INTEGER DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS call_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                api_key_id INTEGER,
+                action TEXT DEFAULT '',
+                task_id INTEGER,
+                ip TEXT DEFAULT '',
+                path TEXT DEFAULT '',
+                status INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
             CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
             CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project_id);
@@ -177,6 +198,17 @@ def delete_project(project_id: int):
         conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
 
 
+def batch_delete_projects(project_ids: list[int]) -> int:
+    """批量删除项目（其任务/资产级联删除），返回删除条数。"""
+    ids = [int(i) for i in (project_ids or []) if i]
+    if not ids:
+        return 0
+    marks = ",".join("?" * len(ids))
+    with _lock, _conn() as conn:
+        cur = conn.execute(f"DELETE FROM projects WHERE id IN ({marks})", ids)
+        return cur.rowcount
+
+
 # ==================== 任务 ====================
 def create_task(project_id: int | None, title: str, target: str = "", max_rounds: int = 3) -> int:
     with _lock, _conn() as conn:
@@ -245,6 +277,17 @@ def get_task_requirements(task_id: int) -> str:
 def delete_task(task_id: int):
     with _lock, _conn() as conn:
         conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+
+
+def batch_delete_tasks(task_ids: list[int]) -> int:
+    """批量删除任务（messages 级联删除），返回删除条数。"""
+    ids = [int(i) for i in (task_ids or []) if i]
+    if not ids:
+        return 0
+    marks = ",".join("?" * len(ids))
+    with _lock, _conn() as conn:
+        cur = conn.execute(f"DELETE FROM tasks WHERE id IN ({marks})", ids)
+        return cur.rowcount
 
 
 # ==================== 消息（会话历史） ====================
@@ -341,6 +384,17 @@ def delete_asset(asset_id: int):
         conn.execute("DELETE FROM assets WHERE id=?", (asset_id,))
 
 
+def batch_delete_assets(asset_ids: list[int]) -> int:
+    """批量删除资产，返回删除条数。"""
+    ids = [int(i) for i in (asset_ids or []) if i]
+    if not ids:
+        return 0
+    marks = ",".join("?" * len(ids))
+    with _lock, _conn() as conn:
+        cur = conn.execute(f"DELETE FROM assets WHERE id IN ({marks})", ids)
+        return cur.rowcount
+
+
 # ==================== 设置 ====================
 def get_setting(key: str, default: Any = "") -> Any:
     with _lock, _conn() as conn:
@@ -404,6 +458,17 @@ def delete_scene(scene_id: int):
         conn.execute("DELETE FROM scenes WHERE id=? AND is_builtin=0", (scene_id,))
 
 
+def batch_delete_scenes(scene_ids: list[int]) -> int:
+    """批量删除场景（内置场景跳过），返回删除条数。"""
+    ids = [int(i) for i in (scene_ids or []) if i]
+    if not ids:
+        return 0
+    marks = ",".join("?" * len(ids))
+    with _lock, _conn() as conn:
+        cur = conn.execute(f"DELETE FROM scenes WHERE id IN ({marks}) AND is_builtin=0", ids)
+        return cur.rowcount
+
+
 # ==================== 用户（鉴权） ====================
 def get_user(username: str) -> Optional[dict]:
     with _lock, _conn() as conn:
@@ -444,6 +509,119 @@ def update_username(old_username: str, new_username: str) -> bool:
             return cur.rowcount > 0
         except sqlite3.IntegrityError:
             return False
+
+
+# ==================== API Keys（外部调用鉴权） ====================
+def create_api_key(name: str, token_hash: str, prefix: str,
+                   scopes: str = "mission", created_by: str = "") -> int:
+    """创建 API Key 记录（仅存哈希 + 展示前缀，不存明文）。
+
+    token_hash 为 sha256(完整 key)；prefix 为展示识别用的 "apt_" + 8 位前缀。
+    明文 key 只在创建时由上层（api_keys.py）返回一次。
+    """
+    with _lock, _conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO api_keys(name, key_hash, prefix, scopes, created_by, created_at)
+               VALUES(?,?,?,?,?,?)""",
+            (name, token_hash, prefix, scopes, created_by, _now()),
+        )
+        return cur.lastrowid
+
+
+def get_api_key(token_hash: str) -> Optional[dict]:
+    """按 key 哈希查询 API Key 记录。"""
+    with _lock, _conn() as conn:
+        r = conn.execute(
+            "SELECT * FROM api_keys WHERE key_hash=?", (token_hash,)
+        ).fetchone()
+        return dict(r) if r else None
+
+
+def get_api_key_by_id(api_key_id: int) -> Optional[dict]:
+    with _lock, _conn() as conn:
+        r = conn.execute(
+            "SELECT * FROM api_keys WHERE id=?", (api_key_id,)
+        ).fetchone()
+        return dict(r) if r else None
+
+
+def list_api_keys() -> list[dict]:
+    """列出全部 API Key（不含哈希，只含展示前缀）。"""
+    with _lock, _conn() as conn:
+        rows = conn.execute(
+            "SELECT id, name, prefix, scopes, created_by, created_at, "
+            "last_used_at, enabled FROM api_keys ORDER BY id DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_api_key(api_key_id: int):
+    with _lock, _conn() as conn:
+        conn.execute("DELETE FROM api_keys WHERE id=?", (api_key_id,))
+
+
+def set_api_key_enabled(api_key_id: int, enabled: bool):
+    with _lock, _conn() as conn:
+        conn.execute(
+            "UPDATE api_keys SET enabled=? WHERE id=?", (1 if enabled else 0, api_key_id)
+        )
+
+
+def touch_api_key(api_key_id: int):
+    """更新 API Key 最近使用时间。"""
+    with _lock, _conn() as conn:
+        conn.execute(
+            "UPDATE api_keys SET last_used_at=? WHERE id=?", (_now(), api_key_id)
+        )
+
+
+def scopes_of_api_key(record: dict) -> set:
+    """解析 API Key 作用域（逗号分隔 → set，空则默认全部）。"""
+    raw = str(record.get("scopes") or "mission")
+    return {s.strip() for s in raw.split(",") if s.strip()}
+
+
+_SCOPE_IMPLIES = {
+    "mission": {"mission", "report", "consult", "cve", "read"},
+    "report": {"report", "read"},
+    "consult": {"consult"},
+    "cve": {"cve"},
+    "read": {"read"},
+}
+
+
+def has_api_scope(record: dict, scope: str) -> bool:
+    """校验 API Key 是否拥有指定作用域。
+
+    作用域继承关系：mission ⊃ {report, consult, cve, read}，report ⊃ read。
+    空作用域视为拥有全部权限。
+    """
+    scopes = scopes_of_api_key(record)
+    if not scopes:
+        return True
+    for s in scopes:
+        if s in _SCOPE_IMPLIES and scope in _SCOPE_IMPLIES[s]:
+            return True
+    return False
+
+
+# ==================== 调用审计（外部 API call_logs） ====================
+def log_api_call(api_key_id: int | None, action: str, task_id: int | None,
+                 ip: str, path: str, status: int):
+    with _lock, _conn() as conn:
+        conn.execute(
+            """INSERT INTO call_logs(api_key_id, action, task_id, ip, path, status, created_at)
+               VALUES(?,?,?,?,?,?,?)""",
+            (api_key_id, action or "", task_id, ip or "", path or "", int(status or 0), _now()),
+        )
+
+
+def list_api_call_logs(limit: int = 100) -> list[dict]:
+    with _lock, _conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM call_logs ORDER BY id DESC LIMIT ?", (int(limit),)
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 # 初始化

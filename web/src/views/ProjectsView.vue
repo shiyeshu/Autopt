@@ -15,45 +15,90 @@
 
       <el-empty v-if="!loading && projects.length === 0" description="暂无项目，点击右上角新建" />
 
-      <div class="project-grid">
-        <el-card
-          v-for="p in projects"
-          :key="p.id"
-          shadow="hover"
-          class="project-card"
-          @click="openProject(p)"
-        >
-          <div class="pc-head">
-            <div class="pc-name">
-              <el-icon color="#10b981"><Folder /></el-icon>
-              <span>{{ p.name }}</span>
-            </div>
-            <div class="pc-time">{{ p.updated_at }}</div>
+      <el-card v-else shadow="never" class="table-card">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <span v-if="selectedProjects.length" class="sel-count">已选 {{ selectedProjects.length }} 个项目</span>
           </div>
-
-          <div class="asset-tags">
-            <el-tag
-              v-for="t in assetTypes"
-              :key="t.key"
-              :type="t.type"
+          <div class="toolbar-right">
+            <el-button
               size="small"
-              effect="light"
-              round
+              type="danger"
+              plain
+              :disabled="!selectedProjects.length"
+              @click="batchRemoveProjects"
             >
-              {{ t.label }} {{ p.asset_counts?.[t.key] || 0 }}
-            </el-tag>
-            <el-tag v-if="!totalAssets(p)" size="small" type="info" effect="plain" round>暂无资产</el-tag>
-          </div>
-
-          <div class="pc-actions" @click.stop>
-            <el-button size="small" type="primary" plain @click="openProject(p)">
-              <el-icon style="margin-right: 4px"><View /></el-icon>
-              查看资产
+              <el-icon style="margin-right: 4px"><Delete /></el-icon>
+              批量删除
             </el-button>
-            <el-button size="small" type="danger" plain @click="removeProject(p)">删除</el-button>
           </div>
-        </el-card>
-      </div>
+        </div>
+
+        <el-table
+          :data="pagedProjects"
+          v-loading="loading"
+          size="default"
+          row-class-name="clickable-row"
+          @row-click="openProject"
+          @selection-change="handleProjectSelChange"
+        >
+          <el-table-column type="selection" width="44" />
+          <el-table-column label="项目名称" min-width="180">
+            <template #default="{ row }">
+              <div class="p-name">
+                <el-icon color="#10b981"><Folder /></el-icon>
+                <span>{{ row.name }}</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="描述" min-width="170" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="source-text">{{ row.description || '-' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="资产统计" min-width="300">
+            <template #default="{ row }">
+              <div class="asset-tags">
+                <el-tag
+                  v-for="t in assetTypes"
+                  :key="t.key"
+                  :type="t.type"
+                  size="small"
+                  effect="light"
+                  round
+                >
+                  {{ t.label }} {{ row.asset_counts?.[t.key] || 0 }}
+                </el-tag>
+                <el-tag v-if="!totalAssets(row)" size="small" type="info" effect="plain" round>暂无资产</el-tag>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column prop="updated_at" label="更新时间" width="170" />
+          <el-table-column label="操作" width="150" fixed="right">
+            <template #default="{ row }">
+              <el-button size="small" type="primary" plain @click.stop="openProject(row)">
+                <el-icon style="margin-right: 4px"><View /></el-icon>
+                查看资产
+              </el-button>
+              <el-button size="small" type="danger" plain @click.stop="removeProject(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <!-- 分页（项目列表） -->
+        <div class="table-footer" v-if="projects.length > projPageSize">
+          <span class="total-info">共 {{ projects.length }} 个项目</span>
+          <el-pagination
+            background
+            layout="total, sizes, prev, pager, next"
+            :total="projects.length"
+            v-model:current-page="projPage"
+            v-model:page-size="projPageSize"
+            :page-sizes="[10, 20, 50]"
+            @size-change="projPage = 1"
+          />
+        </div>
+      </el-card>
     </template>
 
     <!-- ========== 项目资产详情（页面内展示） ========== -->
@@ -246,7 +291,40 @@ const filteredAssets = computed(() => {
   return list
 })
 
-// ---------- 分页 ----------
+// ---------- 项目列表分页 ----------
+const projPage = ref(1)
+const projPageSize = ref(20)
+
+const pagedProjects = computed(() => {
+  const start = (projPage.value - 1) * projPageSize.value
+  return projects.value.slice(start, start + projPageSize.value)
+})
+
+// ---------- 项目多选 + 批量删除 ----------
+const selectedProjects = ref([])
+
+function handleProjectSelChange(rows) {
+  selectedProjects.value = rows
+}
+
+async function batchRemoveProjects() {
+  if (!selectedProjects.value.length) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除选中的 ${selectedProjects.value.length} 个项目？其任务与资产将一并删除。`,
+      '批量删除项目',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    )
+    await projectApi.batchRemove(selectedProjects.value.map((p) => p.id))
+    ElMessage.success('已删除所选项目')
+    selectedProjects.value = []
+    await load()
+  } catch (e) {
+    /* 取消或失败 */
+  }
+}
+
+// ---------- 资产分页 ----------
 const page = ref(1)
 const pageSize = ref(20)
 
@@ -308,6 +386,9 @@ async function load() {
   try {
     const res = await projectApi.list()
     projects.value = res.data
+    // 删除/刷新后修正页码（防止停留在空页）
+    const maxPage = Math.max(1, Math.ceil(projects.value.length / projPageSize.value))
+    if (projPage.value > maxPage) projPage.value = maxPage
   } finally {
     loading.value = false
   }
@@ -511,6 +592,20 @@ onActivated(load)
   font-size: 12px;
   color: var(--el-color-primary);
   font-weight: 600;
+}
+.clickable-row {
+  cursor: pointer;
+}
+.p-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+.p-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mono {

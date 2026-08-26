@@ -29,6 +29,8 @@ from config import config
 from logbus import logbus
 from auth import auth_manager
 
+import api_keys
+
 ensure_utf8_console()
 
 THIS_FILE = Path(__file__).resolve()
@@ -721,6 +723,14 @@ class MissionManager:
         except Exception:
             debate_limit = 3
         task_id = db.create_task(project_id, task_title or target, target, max_rounds=int(max_rounds))
+        # AI 自动任务标题（未手动指定标题时后台生成，不阻塞启动；失败回退 target）
+        if not (task_title or "").strip():
+            threading.Thread(
+                target=_auto_title_worker,
+                args=(task_id, target, requirement or ""),
+                daemon=True,
+                name=f"auto-title-{task_id}",
+            ).start()
         try:
             db.add_message(task_id, "user", f"目标: {target}，安全上限: {max_rounds} 轮")
             if debate_limit:
@@ -871,6 +881,17 @@ class MissionManager:
 mission_manager = MissionManager()
 
 
+def _auto_title_worker(task_id, target, requirement):
+    """后台线程：用 LLM 为任务生成简洁标题（尽力而为，失败保留原标题）。"""
+    try:
+        import agents as _agents
+        title = _agents.generate_task_title(target, requirement)
+        if title:
+            db.update_task(task_id, title=title)
+    except Exception:
+        pass
+
+
 
 # ============================================================
 # FastAPI 应用
@@ -881,10 +902,29 @@ async def lifespan(app: FastAPI):
     logbus.attach_loop(asyncio.get_running_loop())
     # 清理历史误判资产（幂等）：假域名、噪音 URL 等
     _cleanup_legacy_assets()
-    yield
+    # MCP session manager 生命周期（若已挂载 /mcp）
+    if mcp_server is not None:
+        async with mcp_server.lifespan():
+            yield
+    else:
+        yield
 
 
 app = FastAPI(title="AutoPT", version="2.0", lifespan=lifespan)
+
+# 外部调用 API（/api/v1/*，API Key 鉴权，见 external_api.py）
+import external_api
+app.include_router(external_api.router)
+
+# MCP Server（/mcp，streamable HTTP）：供 Claude Desktop / Cursor 等 MCP 客户端调用
+# 挂载失败（未安装 mcp SDK）时优雅降级，不影响其余功能
+try:
+    import mcp_server
+    app.mount("/mcp", mcp_server.streamable_app())
+    print("[MCP] MCP Server 已挂载: /mcp（API Key 鉴权，见 external_api.gate_check）")
+except Exception as _mcp_err:
+    mcp_server = None
+    print(f"[WARN] MCP Server 未挂载（安装 mcp SDK 后重启生效）: {_mcp_err}")
 
 app.add_middleware(
     CORSMiddleware,
@@ -902,6 +942,10 @@ _PUBLIC_API_PATHS = {"/api/auth/login", "/api/health"}
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
+    # 外部调用 API（/api/v1/*）：不校验 UI 登录 token，由 external_api 路由内的
+    # API Key 鉴权依赖负责（见 external_api.require_scope）
+    if path.startswith("/api/v1/"):
+        return await call_next(request)
     if path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
         # 优先 Header；window.open/iframe 下载场景无法带 Header，回退 query ?token=
         token = request.headers.get("authorization", "").replace("Bearer ", "").strip()
@@ -909,6 +953,55 @@ async def auth_middleware(request: Request, call_next):
             token = request.query_params.get("token", "")
         if not auth_manager.validate(token):
             return JSONResponse({"detail": "未登录或登录已过期"}, status_code=401)
+    return await call_next(request)
+
+
+# ---------- 静态资产缓存（哈希文件名可长缓存，index.html 由 SPA 路由负责 no-cache） ----------
+@app.middleware("http")
+async def asset_cache_middleware(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    # 带内容哈希的构建产物：文件名变化即内容变化，可安全长缓存
+    if response.status_code == 200 and (path.startswith("/assets/")):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
+
+
+# ---------- MCP /mcp 鉴权中间件（外部 MCP 客户端经 API Key 调用） ----------
+@app.middleware("http")
+async def mcp_auth_middleware(request: Request, call_next):
+    """/mcp 入口的 API Key 校验（Header 或 ?token=）+ 网关策略（限流/IP 白名单）。
+
+    MCP 工具内部再把 Key 透传给 REST v1，作用域/审计在业务层统一执行。
+    """
+    if not request.url.path.startswith("/mcp"):
+        return await call_next(request)
+    if not mcp_server:
+        return JSONResponse({"detail": "MCP Server 未启用（未安装 mcp SDK）"}, status_code=404)
+    # MCP 开关（DB settings EXT_MCP_ENABLED，默认开启；设置页可切换）
+    try:
+        mcp_enabled = str(db.get_setting("EXT_MCP_ENABLED", "true") or "true").lower() in ("1", "true", "yes", "on")
+    except Exception:
+        mcp_enabled = True
+    if not mcp_enabled:
+        return JSONResponse({"detail": "MCP 服务已禁用（可在系统设置中开启）"}, status_code=503)
+    # 内层 SDK app 的端点路由要求精确尾斜杠（Route('/')），裸路径 /mcp 会 307/405；
+    # 这里统一补斜杠，客户端无论写 /mcp 还是 /mcp/ 都能用
+    if not request.url.path.endswith("/"):
+        request.scope["path"] += "/"
+        if request.scope.get("raw_path"):
+            request.scope["raw_path"] += b"/"
+    token = (
+        request.headers.get("authorization", "").replace("Bearer ", "").strip()
+        or request.query_params.get("token", "")
+    )
+    rec = api_keys.verify(token)
+    if not rec:
+        return JSONResponse({"detail": "无效或已禁用的 API Key"}, status_code=401)
+    gate = external_api.gate_check(request, rec)
+    if gate:
+        return JSONResponse({"detail": gate[1]}, status_code=gate[0])
+    mcp_server.set_auth_context(request)
     return await call_next(request)
 
 
@@ -1001,6 +1094,11 @@ class RagSearchReq(BaseModel):
 
 class ReportsDeleteReq(BaseModel):
     names: list[str] = []
+
+
+class BatchIdsReq(BaseModel):
+    """批量删除请求体（RAG 条目 / 资产 / 任务 / 场景共用）。"""
+    ids: list[int] = []
 
 
 class ReportAssistantReq(BaseModel):
@@ -1229,6 +1327,12 @@ def delete_scene(scene_id: int):
     return {"ok": True}
 
 
+@app.post("/api/scenes/batch-delete")
+def scenes_batch_delete(req: BatchIdsReq):
+    """批量删除场景（内置场景自动跳过）。"""
+    return {"ok": True, "deleted": db.batch_delete_scenes(req.ids)}
+
+
 # ---------- 日志轮询（与原 LogPollingManager 语义一致） ----------
 @app.get("/api/logs/poll")
 def logs_poll(position: int = 0, size: int = 0, meta_only: int = 0, task_id: int | None = None):
@@ -1331,6 +1435,12 @@ def delete_project(project_id: int):
     return {"ok": True}
 
 
+@app.post("/api/projects/batch-delete")
+def projects_batch_delete(req: BatchIdsReq):
+    """批量删除项目（其任务与资产级联删除）。"""
+    return {"ok": True, "deleted": db.batch_delete_projects(req.ids)}
+
+
 @app.get("/api/projects/{project_id}/assets")
 def list_project_assets(project_id: int):
     return db.list_assets(project_id)
@@ -1365,6 +1475,18 @@ def list_task_messages(task_id: int):
 def list_task_assets(task_id: int):
     """指定任务的资产（资产图谱数据源）。"""
     return db.list_assets_by_task(task_id)
+
+
+@app.post("/api/tasks/batch-delete")
+def tasks_batch_delete(req: BatchIdsReq):
+    """批量删除历史会话（messages 级联删除）。"""
+    return {"ok": True, "deleted": db.batch_delete_tasks(req.ids)}
+
+
+@app.post("/api/assets/batch-delete")
+def assets_batch_delete(req: BatchIdsReq):
+    """批量删除资产。"""
+    return {"ok": True, "deleted": db.batch_delete_assets(req.ids)}
 
 
 @app.delete("/api/tasks/{task_id}")
@@ -2038,6 +2160,13 @@ def rag_delete_entry(entry_id: int):
     return {"ok": True}
 
 
+@app.post("/api/rag/entries/batch-delete")
+def rag_entries_batch_delete(req: BatchIdsReq):
+    """批量删除知识条目（连带向量/分词记录）。"""
+    n = rag_store.rag_store.batch_delete_entries(req.ids)
+    return {"ok": True, "deleted": n}
+
+
 @app.post("/api/rag/entries")
 def rag_add_entry(req: RagEntryReq):
     if not req.title.strip() or not req.content.strip():
@@ -2138,6 +2267,64 @@ async def rag_import(file: UploadFile = File(...)):
 
 
 # ============================================================
+# 外部 API Key 管理（Web 设置页用，UI 登录态鉴权）
+# 创建的 Key 写入 SQLite、即时生效，无需重启进程
+# ============================================================
+class ApiKeyCreateReq(BaseModel):
+    name: str
+    scopes: str = "mission"   # 逗号分隔: mission/report/consult/cve/read
+
+
+@app.get("/api/api-keys")
+def list_api_keys_ui():
+    """API Key 列表（仅展示前缀，不含明文）。"""
+    return db.list_api_keys()
+
+
+@app.post("/api/api-keys")
+def create_api_key_ui(req: ApiKeyCreateReq, request: Request):
+    """创建 API Key，明文只返回这一次。"""
+    name = (req.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="API Key 名称不能为空")
+    username = auth_manager.validate(_bearer_token(request)) or ""
+    try:
+        rec = api_keys.create(name, (req.scopes or "mission").strip(), username)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, **rec}
+
+
+@app.delete("/api/api-keys/{key_id}")
+def delete_api_key_ui(key_id: int):
+    """删除 API Key（立即失效）。"""
+    if not db.get_api_key_by_id(key_id):
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    db.delete_api_key(key_id)
+    return {"ok": True}
+
+
+@app.post("/api/api-keys/{key_id}/toggle")
+def toggle_api_key_ui(key_id: int):
+    """启用 / 禁用 API Key。"""
+    k = db.get_api_key_by_id(key_id)
+    if not k:
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    db.set_api_key_enabled(key_id, not k["enabled"])
+    return {"ok": True, "enabled": not k["enabled"]}
+
+
+@app.get("/api/api-keys/logs")
+def api_key_logs_ui(limit: int = 100):
+    """外部 API 调用审计日志。"""
+    try:
+        limit = max(1, min(int(limit or 100), 500))
+    except Exception:
+        limit = 100
+    return db.list_api_call_logs(limit)
+
+
+# ============================================================
 # Vue SPA 托管（web/dist 构建产物）
 # ============================================================
 DIST_DIR = PROJECT_ROOT / "web" / "dist"
@@ -2152,10 +2339,16 @@ def spa(full_path: str):
         candidate = (DIST_DIR / full_path).resolve()
         # 仅允许 dist 目录内的真实文件
         if full_path and candidate.is_file() and str(candidate).startswith(str(DIST_DIR.resolve())):
-            return FileResponse(str(candidate))
+            # 带内容哈希的构建资产可长缓存（文件名变化即内容变化）
+            headers = {}
+            if full_path.startswith("assets/"):
+                headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            return FileResponse(str(candidate), headers=headers)
         index = DIST_DIR / "index.html"
         if index.exists():
-            return FileResponse(str(index))
+            # index.html 不缓存：SPA 每次取最新构建索引，
+            # 避免浏览器沿用旧 index 引用已删除的旧哈希 chunk（Vite 新构建会替换文件名）
+            return FileResponse(str(index), headers={"Cache-Control": "no-cache"})
     return JSONResponse({"detail": "前端未构建: 请在 web 目录执行 npm install && npm run build"}, status_code=200)
 
 
@@ -2165,4 +2358,5 @@ if __name__ == "__main__":
     print("  AutoPT Web Server (FastAPI + Vue)")
     print("  http://localhost:8080")
     print("=" * 60)
-    uvicorn.run(app, host="127.0.0.1", port=8080, log_level="info")
+    # AUTOPT_HOST: 默认仅本机；Docker 容器部署时设为 0.0.0.0（见 docker/docker-entrypoint.sh）
+    uvicorn.run(app, host=os.environ.get("AUTOPT_HOST", "127.0.0.1"), port=8080, log_level="info")

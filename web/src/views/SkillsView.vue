@@ -4,7 +4,8 @@
       <div>
         <h2>Skill 技能管理</h2>
         <p class="page-desc">
-          Claude 公开目录格式：skills/&lt;名称&gt;/SKILL.md + scripts/ 脚本，激活后自动注入 Agent 上下文
+          Claude 公开目录格式：skills/&lt;名称&gt;/SKILL.md + scripts/ 脚本。
+          仅<b class="accent">已激活</b>的 Skill 会进入索引并注入 Agent 上下文（未激活不会加载）。
         </p>
       </div>
       <div class="head-actions">
@@ -27,52 +28,129 @@
       </div>
     </div>
 
-    <el-empty v-if="!loading && skills.length === 0" description="暂无 Skill，点击右上角新建，或将 SKILL.md 放入 skills/ 目录后点击扫描" />
+    <!-- 无任何 Skill：整页空提示 -->
+    <el-card v-if="!loading && skills.length === 0" shadow="never" class="empty-card">
+      <el-empty description="暂无 Skill，点击右上角「新建 Skill」或「扫描目录」" />
+    </el-card>
 
-    <div class="skill-list">
-      <el-card v-for="s in skills" :key="s.name" shadow="hover" class="skill-card">
-        <div class="sc-head">
-          <div class="sc-title">
-            <el-icon color="#8b5cf6"><Collection /></el-icon>
-            <span class="sc-name">{{ s.title || s.name }}</span>
-            <span class="sc-key">{{ s.name }}</span>
-            <el-tag v-if="s.scripts && s.scripts.length" size="small" type="warning" effect="light" round>
-              <el-icon style="margin-right: 3px"><Files /></el-icon>
-              脚本 {{ s.scripts.length }}
-            </el-tag>
-          </div>
-          <div class="sc-status">
-            <el-tag :type="s.enabled ? 'success' : 'info'" size="small" effect="light">
-              {{ s.enabled ? '● 激活' : '○ 关闭' }}
-            </el-tag>
-          </div>
+    <!-- 两栏布局：左侧文件树 + 右侧详情 -->
+    <div v-else class="main-grid">
+      <!-- 左侧：筛选 + 文件树 -->
+      <el-card shadow="never" class="tree-card" v-loading="loading">
+        <div class="tree-toolbar">
+          <el-input
+            v-model="keyword"
+            placeholder="搜索名称 / 标题 / 描述"
+            clearable
+            class="kw-input"
+            :prefix-icon="'Search'"
+          />
+          <el-radio-group v-model="currentFilter" size="default" class="filter-group">
+            <el-radio-button value="all">全部（{{ skills.length }}）</el-radio-button>
+            <el-radio-button value="1">已启用（{{ activeCount }}）</el-radio-button>
+            <el-radio-button value="0">未启用（{{ skills.length - activeCount }}）</el-radio-button>
+          </el-radio-group>
         </div>
 
-        <div v-if="s.description" class="sc-desc">{{ s.description }}</div>
+        <div class="tree-body">
+          <el-empty
+            v-if="!loading && visibleSkills.length === 0"
+            description="没有匹配的 Skill"
+            :image-size="80"
+          />
+          <el-tree
+            v-else
+            ref="treeRef"
+            :data="treeData"
+            node-key="key"
+            highlight-current
+            :expand-on-click-node="false"
+            default-expand-all
+            :current-node-key="selectedSkill ? selectedSkill.name : null"
+            @node-click="onNodeClick"
+            class="skill-tree"
+          >
+            <template #default="{ data }">
+              <span class="tree-item">
+                <el-icon class="tree-icon" :class="{ 'is-off': !data.enabled }"><Collection /></el-icon>
+                <el-tooltip
+                  :content="data.name && data.name !== data.label ? `目录名: ${data.name}` : ''"
+                  placement="top"
+                >
+                  <span class="tree-label" :class="{ 'is-off': !data.enabled }">{{ data.label }}</span>
+                </el-tooltip>
+                <el-tooltip
+                  :content="data.enabled ? '点击关闭（不再注入上下文）' : '点击激活（进入索引加载）'"
+                  placement="top"
+                >
+                  <el-switch
+                    class="tree-switch"
+                    :model-value="!!data.enabled"
+                    inline-prompt
+                    active-text="开"
+                    inactive-text="关"
+                    @click.stop
+                    @change="(v) => toggleSkillNode(data, v)"
+                  />
+                </el-tooltip>
+              </span>
+            </template>
+          </el-tree>
+        </div>
+      </el-card>
 
-        <el-collapse>
-          <el-collapse-item title="查看内容">
-            <pre class="sc-content">{{ s.content }}</pre>
-          </el-collapse-item>
-          <el-collapse-item v-if="s.scripts && s.scripts.length" :title="`附带脚本（${s.scripts.length} 个，Agent 可调用）`">
-            <div class="script-list">
-              <div v-for="rel in s.scripts" :key="rel" class="script-item">
-                <el-icon color="#f59e0b"><Document /></el-icon>
-                <span class="mono">{{ rel }}</span>
-              </div>
+      <!-- 右侧：Skill 详情 -->
+      <el-card shadow="never" class="detail-card">
+        <el-empty v-if="!selectedSkill" description="从左侧选择 Skill 查看详情" />
+
+        <div v-else class="dt-wrap">
+          <div class="dt-head">
+            <div class="dt-title-wrap">
+              <h3 class="dt-title">{{ selectedSkill.title || selectedSkill.name }}</h3>
+              <span class="dt-name mono">{{ selectedSkill.name }}</span>
             </div>
-          </el-collapse-item>
-        </el-collapse>
+            <div class="dt-tags">
+              <el-tag size="small" :type="selectedSkill.enabled ? 'success' : 'info'" effect="light">
+                {{ selectedSkill.enabled ? '● 已激活' : '○ 未激活' }}
+              </el-tag>
+              <el-tag
+                v-if="selectedSkill.scripts && selectedSkill.scripts.length"
+                size="small"
+                type="warning"
+                effect="light"
+              >
+                脚本 {{ selectedSkill.scripts.length }}
+              </el-tag>
+            </div>
+          </div>
 
-        <div class="sc-actions">
-          <el-button size="small" @click="exportOne(s)">
-            <el-icon style="margin-right: 4px"><Download /></el-icon>
-            导出
-          </el-button>
-          <el-button size="small" :type="s.enabled ? 'warning' : 'success'" plain @click="toggle(s)">
-            {{ s.enabled ? '关闭' : '激活' }}
-          </el-button>
-          <el-button size="small" type="danger" plain @click="remove(s)">删除</el-button>
+          <div v-if="selectedSkill.description" class="dt-desc">{{ selectedSkill.description }}</div>
+
+          <div class="dt-switch">
+            <span class="dt-switch-tip" :class="{ on: selectedSkill.enabled }">
+              {{ selectedSkill.enabled
+                ? '已激活：进入索引并注入 Agent 上下文'
+                : '未激活：不会加载（可在左侧列表中打开开关）' }}
+            </span>
+          </div>
+
+          <pre class="dt-content">{{ selectedSkill.content }}</pre>
+
+          <div v-if="selectedSkill.scripts && selectedSkill.scripts.length" class="dt-scripts">
+            <div class="dt-sub">附带脚本（Agent 可用 execution_tool 调用）</div>
+            <div v-for="rel in selectedSkill.scripts" :key="rel" class="script-item mono">{{ rel }}</div>
+          </div>
+
+          <div class="dt-actions">
+            <el-button @click="exportOne(selectedSkill)">
+              <el-icon style="margin-right: 4px"><Download /></el-icon>
+              导出
+            </el-button>
+            <el-button type="danger" @click="remove(selectedSkill)">
+              <el-icon style="margin-right: 4px"><Delete /></el-icon>
+              删除
+            </el-button>
+          </div>
         </div>
       </el-card>
     </div>
@@ -128,7 +206,7 @@
       <el-alert
         type="info"
         :closable="false"
-        title="支持 zip 压缩包（<名称>/SKILL.md 或 skills/<名称>/SKILL.md）与文件夹导入；同名 Skill 自动创建为「原名+随机后缀」，不覆盖"
+        title="支持 zip 压缩包（<名称>/SKILL.md 或 skills/<名称>/SKILL.md）与文件夹导入；同名 Skill 自动创建为「原名+随机后缀」，不覆盖。导入后默认为激活状态。"
         style="margin-bottom: 16px"
       />
       <el-form label-position="top">
@@ -188,12 +266,88 @@
 </template>
 
 <script setup>
-import { ref, onActivated } from 'vue'
+import { ref, computed, watch, nextTick, onActivated } from 'vue'
 import { skillApi } from '../api'
 
 const skills = ref([])
 const loading = ref(false)
 const scanning = ref(false)
+
+// 筛选 / 搜索（currentFilter: 'all' | '1' | '0'）
+const keyword = ref('')
+const currentFilter = ref('all')
+
+// 右侧详情：当前选中的 skill
+const selectedSkill = ref(null)
+
+// 文件树实例（数据重载后同步高亮用）
+const treeRef = ref(null)
+
+const activeCount = computed(() => skills.value.filter((s) => s.enabled).length)
+
+// 按状态筛选 + 关键词搜索后的 skill 列表（树的数据来源）
+const visibleSkills = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  const st = currentFilter.value
+  return skills.value.filter((s) => {
+    if (st !== 'all' && (s.enabled ? '1' : '0') !== st) return false
+    if (!kw) return true
+    const hay = [s.name, s.title, s.description].join(' ').toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+// 由 skills + 筛选状态构建左侧列表（树）：每个节点 = 一个 Skill，显示中文标题，
+// 不再展示 SKILL.md / scripts 等文件节点（用户要求按 Skill 列表展示）
+const treeData = computed(() =>
+  visibleSkills.value.map((s) => ({
+    key: s.name,
+    label: s.title || s.name,   // 树节点显示标题（无标题回退目录名）
+    name: s.name,
+    raw: s,
+    enabled: !!s.enabled,
+  }))
+)
+
+// 点击节点：选中该 Skill
+function onNodeClick(data) {
+  if (data && data.raw) selectedSkill.value = data.raw
+}
+
+// 节点行内开关：乐观更新 + 失败回滚，避免整表重载导致状态错乱
+async function toggleSkillNode(data, v) {
+  const row = data.raw
+  const prev = !!row.enabled
+  row.enabled = v ? 1 : 0
+  data.enabled = !!row.enabled
+  try {
+    await skillApi.toggle(row.name)
+    ElMessage.success(v ? `已激活「${row.name}」，进入索引加载` : `已关闭「${row.name}」，不再加载`)
+  } catch (e) {
+    row.enabled = prev ? 1 : 0
+    data.enabled = prev
+    ElMessage.error('操作失败，请重试')
+  }
+}
+
+// 筛选 / 搜索变化时，若当前选中项被过滤掉则清空选中
+watch([currentFilter, keyword], () => {
+  if (
+    selectedSkill.value &&
+    !visibleSkills.value.some((s) => s.name === selectedSkill.value.name)
+  ) {
+    selectedSkill.value = null
+  }
+})
+
+// 数据重载 / 筛选变化后，把树高亮同步回当前选中项
+function syncCurrentNode() {
+  nextTick(() => {
+    if (selectedSkill.value) treeRef.value?.setCurrentKey(selectedSkill.value.name)
+    else treeRef.value?.setCurrentKey(null)
+  })
+}
+
 const createVisible = ref(false)
 const creating = ref(false)
 const form = ref({ name: '', title: '', description: '', content: '' })
@@ -343,6 +497,8 @@ async function load() {
   try {
     const res = await skillApi.list()
     skills.value = res.data
+    // 数据重载后同步树高亮到当前选中项
+    syncCurrentNode()
   } finally {
     loading.value = false
   }
@@ -384,32 +540,27 @@ async function doCreate() {
   }
 }
 
-async function toggle(s) {
-  try {
-    await skillApi.toggle(s.name)
-    await load()
-  } catch (e) {
-    /* ignore */
-  }
-}
-
-async function remove(s) {
+async function remove(row) {
   try {
     await ElMessageBox.confirm(
-      `确定删除 Skill「${s.title || s.name}」？其目录与脚本将一并删除。`,
+      `确定删除 Skill「${row.title || row.name}」？其目录与脚本将一并删除。`,
       '删除 Skill',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
     )
-    await skillApi.remove(s.name)
+    await skillApi.remove(row.name)
     ElMessage.warning('已删除')
+    // 若删除的是当前选中项则清空右侧详情
+    if (selectedSkill.value && selectedSkill.value.name === row.name) {
+      selectedSkill.value = null
+    }
     await load()
   } catch (e) {
     /* 取消 */
   }
 }
 
-function exportOne(s) {
-  window.open(skillApi.exportUrl(s.name), '_blank')
+function exportOne(row) {
+  window.open(skillApi.exportUrl(row.name), '_blank')
 }
 
 function exportAll() {
@@ -423,12 +574,13 @@ onActivated(load)
 .page-wrap {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
 .page-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  gap: 12px;
 }
 .page-head h2 {
   margin: 0;
@@ -439,87 +591,185 @@ onActivated(load)
   font-size: 13px;
   color: var(--el-text-color-secondary);
 }
+.accent {
+  color: var(--el-color-success);
+  font-weight: 600;
+}
 .head-actions {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.skill-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(430px, 1fr));
-  gap: 14px;
-}
-.skill-card {
-  border-radius: 10px;
-}
-.sc-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.sc-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-.sc-name {
-  font-weight: 700;
-}
-.sc-key {
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-  font-family: 'JetBrains Mono', Consolas, monospace;
-}
-.sc-status {
   flex-shrink: 0;
 }
-.sc-desc {
-  font-size: 12.5px;
-  color: var(--el-text-color-regular);
-  margin-bottom: 6px;
+
+/* 两栏布局：左侧 340px 固定 + 右侧自适应 */
+.main-grid {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  min-height: 0;
 }
-.sc-content {
+
+/* 左侧树卡片 */
+.tree-card {
+  width: 340px;
+  flex-shrink: 0;
+  border-radius: 10px;
+}
+.tree-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.kw-input {
+  width: 100%;
+}
+.filter-group {
+  width: 100%;
+}
+.filter-group :deep(.el-radio-button) {
+  flex: 1;
+}
+.filter-group :deep(.el-radio-button__inner) {
+  width: 100%;
+}
+.tree-body {
+  margin-top: 12px;
+  max-height: calc(100vh - 330px);
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.skill-tree {
+  background: transparent;
+}
+.skill-tree :deep(.el-tree-node__content) {
+  height: 34px;
+}
+
+.tree-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding-right: 4px;
+}
+.tree-icon {
+  font-size: 15px;
+  color: var(--el-text-color-secondary);
+  flex-shrink: 0;
+}
+.tree-icon.is-off {
+  color: var(--el-text-color-placeholder);
+}
+.tree-label {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+  min-width: 0;
+}
+.tree-label.is-off {
+  color: var(--el-text-color-secondary);
+}
+.tree-switch {
+  flex-shrink: 0;
+  transform: scale(0.82);
+  transform-origin: right center;
+}
+
+/* 右侧详情卡片 */
+.detail-card {
+  flex: 1;
+  min-width: 0;
+  border-radius: 10px;
+}
+.dt-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.dt-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.dt-title-wrap {
+  min-width: 0;
+}
+.dt-title {
+  margin: 0;
+  font-size: 17px;
+}
+.dt-name {
+  font-size: 12.5px;
+  color: var(--el-text-color-secondary);
+}
+.dt-tags {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.mono {
+  font-family: 'JetBrains Mono', Consolas, monospace;
+}
+.dt-desc {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+}
+.dt-switch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.dt-switch-tip {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.dt-switch-tip.on {
+  color: var(--el-color-success);
+}
+.dt-content {
   margin: 0;
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 12.5px;
   font-family: 'JetBrains Mono', Consolas, monospace;
-  max-height: 300px;
+  max-height: 50vh;
   overflow-y: auto;
-  padding: 10px;
-  border-radius: 6px;
+  padding: 12px;
+  border-radius: 8px;
   background: var(--el-fill-color-light);
 }
-.script-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+.dt-scripts {
+  margin-top: 2px;
+}
+.dt-sub {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
 }
 .script-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  padding: 3px 8px;
+  font-size: 12px;
+  padding: 4px 10px;
   border-radius: 6px;
   background: var(--el-fill-color-light);
-}
-.script-item .mono {
+  margin-bottom: 4px;
   color: var(--el-text-color-regular);
 }
-.sc-actions {
+.dt-actions {
   display: flex;
-  justify-content: flex-end;
   gap: 8px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--el-border-color-lighter);
 }
+
+.empty-card {
+  border-radius: 10px;
+}
+
 .form-tip {
   font-size: 11px;
   color: var(--el-text-color-secondary);

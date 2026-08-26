@@ -425,6 +425,31 @@ def create_llm(role: str, temperature: float = 0.1):
     )
 
 
+def generate_task_title(target: str, requirement: str = "") -> str:
+    """根据目标与用户需求，用 LLM 生成简洁的中文任务标题（自动命名）。
+
+    失败时返回空串（调用方回退为 target 本身）。
+    """
+    try:
+        llm = create_llm("STRATEGIST", temperature=0.3)
+        prompt = (
+            "你是安全测试平台的任务命名助手。请根据下面给出的测试目标与用户需求，"
+            "生成一个简洁的中文任务标题（不超过 18 字），格式如「XX 站点登录绕过专项检测」。"
+            "只输出标题本身，不要引号、不要序号、不要任何解释。\n"
+            f"目标: {str(target)[:120]}\n"
+            f"用户需求: {(str(requirement) or '常规安全检查')[:200]}"
+        )
+        resp = llm.invoke(prompt)
+        text = getattr(resp, "content", None)
+        if text is None:
+            text = str(resp)
+        title = str(text).strip().strip('"').strip("'").strip("“”‘’")
+        title = re.sub(r"[\r\n]+", " ", title).strip()
+        return title[:40] if title else ""
+    except Exception:
+        return ""
+
+
 def get_local_system_type() -> str:
     import platform
     system = platform.system().lower()

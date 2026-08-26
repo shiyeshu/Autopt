@@ -12,6 +12,10 @@
           <el-option label="已停止" value="stopped" />
           <el-option label="失败" value="failed" />
         </el-select>
+        <el-button type="danger" plain :disabled="!selected.length" @click="batchRemove">
+          <el-icon style="margin-right: 4px"><Delete /></el-icon>
+          批量删除
+        </el-button>
         <el-button @click="load">
           <el-icon style="margin-right: 4px"><Refresh /></el-icon>
           刷新
@@ -28,7 +32,8 @@
     </div>
 
     <el-card shadow="never" class="table-card">
-      <el-table :data="filtered" v-loading="loading" empty-text="暂无任务记录">
+      <el-table :data="paged" v-loading="loading" empty-text="暂无任务记录" @selection-change="handleSelChange">
+        <el-table-column type="selection" width="44" />
         <el-table-column prop="title" label="任务标题" min-width="220" show-overflow-tooltip />
         <el-table-column prop="target" label="目标" min-width="180" show-overflow-tooltip>
           <template #default="{ row }">
@@ -56,6 +61,17 @@
           </template>
         </el-table-column>
       </el-table>
+      <div class="pager-row">
+        <el-pagination
+          v-if="filtered.length > pageSize"
+          v-model:current-page="page"
+          v-model:page-size="pageSize"
+          :total="filtered.length"
+          :page-sizes="[10, 20, 50]"
+          layout="total, sizes, prev, pager, next"
+          background
+        />
+      </div>
     </el-card>
 
     <!-- 查看详情 -->
@@ -117,7 +133,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onActivated } from 'vue'
+import { ref, computed, watch, onActivated } from 'vue'
 import { useRouter } from 'vue-router'
 import { taskApi } from '../api'
 import { appStore } from '../stores/app'
@@ -131,6 +147,35 @@ const filtered = computed(() => {
   if (!statusFilter.value) return tasks.value
   return tasks.value.filter((t) => t.status === statusFilter.value)
 })
+
+// 分页（作用在过滤后的数据上）
+const page = ref(1)
+const pageSize = ref(20)
+const paged = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return filtered.value.slice(start, start + pageSize.value)
+})
+function clampPage() {
+  const maxPage = Math.max(1, Math.ceil(filtered.value.length / pageSize.value))
+  if (page.value > maxPage) page.value = maxPage
+}
+watch(filtered, clampPage)
+
+// 批量删除
+const selected = ref([])
+function handleSelChange(rows) {
+  selected.value = rows
+}
+async function batchRemove() {
+  if (!selected.value.length) return
+  await ElMessageBox.confirm(`确定删除选中的 ${selected.value.length} 个项目？`, '批量删除', {
+    type: 'warning',
+  })
+  await taskApi.batchRemove(selected.value.map((s) => s.id))
+  ElMessage.success('已删除')
+  selected.value = []
+  await load()
+}
 
 const statCards = computed(() => {
   const t = tasks.value
@@ -292,6 +337,11 @@ onActivated(load)
 
 .table-card {
   border-radius: 10px;
+}
+.pager-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
 }
 
 .msg-count {

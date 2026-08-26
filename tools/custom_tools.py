@@ -91,14 +91,17 @@ def execution_tool(cmd: str) -> str:
             pass
 
         # 使用 Popen 以便支持停止按钮终止进程
-        proc = subprocess.Popen(
-            command,
+        popen_kwargs = dict(
             shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=cwd,
             env=env,
         )
+        # Linux 下使用独立进程组，便于 stop 时终止整个子进程树（Windows 由 Job Object 承担）
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(command, **popen_kwargs)
         if hjob:
             assign_to_job(hjob, proc.pid)
         # per-task 子进程注册（单任务停止时只终止本任务进程）

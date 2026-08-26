@@ -5,17 +5,24 @@
         <h2>任务场景管理</h2>
         <p class="page-desc">场景会注入到策略官/操作员的提示词中，影响任务测试风格（企业自测/SRC/攻防/CTF/自定义）</p>
       </div>
-      <el-button type="primary" @click="openCreate">
-        <el-icon style="margin-right: 4px"><Plus /></el-icon>
-        新建场景
-      </el-button>
+      <div class="head-actions">
+        <el-button type="danger" plain :disabled="!selected.length" @click="batchRemove">
+          <el-icon style="margin-right: 4px"><Delete /></el-icon>
+          批量删除
+        </el-button>
+        <el-button type="primary" @click="openCreate">
+          <el-icon style="margin-right: 4px"><Plus /></el-icon>
+          新建场景
+        </el-button>
+      </div>
     </div>
 
     <el-empty v-if="!loading && scenes.length === 0" description="暂无场景" />
 
     <div class="scene-grid">
-      <el-card v-for="s in scenes" :key="s.id" shadow="hover" class="scene-card">
+      <el-card v-for="s in paged" :key="s.id" shadow="hover" class="scene-card">
         <div class="sc-head">
+          <el-checkbox :model-value="isSelected(s)" @change="(v) => toggleSelect(s, v)" />
           <div class="sc-title">
             <el-icon color="#8b5cf6"><Opportunity /></el-icon>
             <span class="sc-name">{{ s.name }}</span>
@@ -30,6 +37,18 @@
         <div class="sc-desc">{{ s.description || '（无描述）' }}</div>
         <div class="sc-prompt-preview">{{ preview(s.prompt, 120) }}</div>
       </el-card>
+    </div>
+
+    <div class="pager-row">
+      <el-pagination
+        v-if="filtered.length > pageSize"
+        v-model:current-page="page"
+        v-model:page-size="pageSize"
+        :total="filtered.length"
+        :page-sizes="[10, 20, 50]"
+        layout="total, sizes, prev, pager, next"
+        background
+      />
     </div>
 
     <!-- 新建 / 编辑 -->
@@ -66,11 +85,48 @@
 </template>
 
 <script setup>
-import { ref, onActivated } from 'vue'
+import { ref, computed, watch, onActivated } from 'vue'
 import { sceneApi } from '../api'
 
 const scenes = ref([])
 const loading = ref(false)
+
+// 分页
+const page = ref(1)
+const pageSize = ref(20)
+const filtered = computed(() => scenes.value)
+const paged = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return filtered.value.slice(start, start + pageSize.value)
+})
+function clampPage() {
+  const maxPage = Math.max(1, Math.ceil(filtered.value.length / pageSize.value))
+  if (page.value > maxPage) page.value = maxPage
+}
+watch(filtered, clampPage)
+
+// 批量删除（后端会自动跳过内置场景）
+const selected = ref([])
+function isSelected(s) {
+  return selected.value.includes(s)
+}
+function toggleSelect(s, checked) {
+  if (checked) {
+    if (!selected.value.includes(s)) selected.value.push(s)
+  } else {
+    selected.value = selected.value.filter((x) => x !== s)
+  }
+}
+async function batchRemove() {
+  if (!selected.value.length) return
+  await ElMessageBox.confirm(`确定删除选中的 ${selected.value.length} 个项目？`, '批量删除', {
+    type: 'warning',
+  })
+  await sceneApi.batchRemove(selected.value.map((s) => s.id))
+  ElMessage.success('已删除')
+  selected.value = []
+  await load()
+}
 
 const editVisible = ref(false)
 const editing = ref(null)
@@ -176,6 +232,16 @@ onActivated(load)
   color: var(--el-text-color-secondary);
 }
 
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pager-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
 .scene-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));

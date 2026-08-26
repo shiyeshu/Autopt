@@ -1,0 +1,63 @@
+# AutoPT Docker Compose 部署
+# 用法：
+#   docker compose up -d --build
+# 访问：http://127.0.0.1:8080  （默认账号 admin / admin123，可用 AUTH_PASSWORD 覆盖）
+# 详细说明：docs/docker.md
+services:
+  autopt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: autopt:latest
+    container_name: autopt
+    ports:
+      - "8080:8080"
+    environment:
+      # ---- 必填：LLM 全局 API Key（首次启动导入数据库）----
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-sk-please-set-me}
+      # ---- 可选：模型与端点 ----
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      # ---- 可选：各 Agent 独立 Key（留空继承全局）----
+      STRATEGIST_API_KEY: ${STRATEGIST_API_KEY:-}
+      STRATEGIST_BASE_URL: ${STRATEGIST_BASE_URL:-}
+      STRATEGIST_MODEL: ${STRATEGIST_MODEL:-}
+      DEPUTY_API_KEY: ${DEPUTY_API_KEY:-}
+      DEPUTY_BASE_URL: ${DEPUTY_BASE_URL:-}
+      DEPUTY_MODEL: ${DEPUTY_MODEL:-}
+      OPERATOR_API_KEY: ${OPERATOR_API_KEY:-}
+      OPERATOR_BASE_URL: ${OPERATOR_BASE_URL:-}
+      OPERATOR_MODEL: ${OPERATOR_MODEL:-}
+      AUDITOR_API_KEY: ${AUDITOR_API_KEY:-}
+      AUDITOR_BASE_URL: ${AUDITOR_BASE_URL:-}
+      AUDITOR_MODEL: ${AUDITOR_MODEL:-}
+      INSPECTOR_API_KEY: ${INSPECTOR_API_KEY:-}
+      INSPECTOR_BASE_URL: ${INSPECTOR_BASE_URL:-}
+      INSPECTOR_MODEL: ${INSPECTOR_MODEL:-}
+      HTML_REPORTER_API_KEY: ${HTML_REPORTER_API_KEY:-}
+      HTML_REPORTER_BASE_URL: ${HTML_REPORTER_BASE_URL:-}
+      HTML_REPORTER_MODEL: ${HTML_REPORTER_MODEL:-}
+      # ---- 可选：Web 登录密码（默认 admin123）----
+      AUTH_PASSWORD: ${AUTH_PASSWORD:-}
+      # ---- 可选：RAG Embedding ----
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      RAG_EMBEDDING_ENABLED: ${RAG_EMBEDDING_ENABLED:-false}
+      # ---- 时区 ----
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      # 运行时数据持久化（数据库 / 日志 / 报告 / 任务工作目录）
+      - ./data:/opt/autopt/data
+      - ./logs:/opt/autopt/logs
+      - ./reports:/opt/autopt/reports
+      - ./task_workspace:/opt/autopt/task_workspace
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # 任务引擎会执行系统命令（渗透测试工具），需要足够权限；不添加额外 capabilities 以保持容器隔离
+    read_only: false

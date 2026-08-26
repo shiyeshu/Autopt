@@ -33,9 +33,17 @@
 
     <el-empty v-if="!loading && reports.length === 0" description="暂无报告，任务完成后自动生成" />
 
+    <div class="table-toolbar">
+      <el-button type="danger" plain :disabled="!selected.length" @click="batchRemove">
+        <el-icon style="margin-right: 4px"><Delete /></el-icon>
+        批量删除
+      </el-button>
+    </div>
+
     <div class="report-grid">
-      <el-card v-for="r in reports" :key="r.group" shadow="hover" class="report-card">
+      <el-card v-for="r in paged" :key="r.group" shadow="hover" class="report-card">
         <div class="rc-head">
+          <el-checkbox :model-value="isSelected(r)" @change="(v) => toggleSelect(r, v)" />
           <div class="rc-icon"><el-icon :size="26" color="#f59e0b"><Document /></el-icon></div>
           <div class="rc-info">
             <div class="rc-target">{{ r.target || r.group }}</div>
@@ -73,6 +81,18 @@
           <el-button size="small" type="danger" plain @click="removeGroup(r)">删除</el-button>
         </div>
       </el-card>
+    </div>
+
+    <div class="pager-row">
+      <el-pagination
+        v-if="filtered.length > pageSize"
+        v-model:current-page="page"
+        v-model:page-size="pageSize"
+        :total="filtered.length"
+        :page-sizes="[10, 20, 50]"
+        layout="total, sizes, prev, pager, next"
+        background
+      />
     </div>
 
     <!-- CVE 漏洞详情 -->
@@ -150,11 +170,49 @@
 </template>
 
 <script setup>
-import { ref, onActivated } from 'vue'
+import { ref, computed, watch, onActivated } from 'vue'
 import { reportApi, vulnApi, taskApi, sceneApi } from '../api'
 
 const reports = ref([])
 const loading = ref(false)
+
+// 分页
+const page = ref(1)
+const pageSize = ref(20)
+const filtered = computed(() => reports.value)
+const paged = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return filtered.value.slice(start, start + pageSize.value)
+})
+function clampPage() {
+  const maxPage = Math.max(1, Math.ceil(filtered.value.length / pageSize.value))
+  if (page.value > maxPage) page.value = maxPage
+}
+watch(filtered, clampPage)
+
+// 批量删除（按报告组，收集所有选中组的文件 name 列表）
+const selected = ref([])
+function isSelected(r) {
+  return selected.value.includes(r)
+}
+function toggleSelect(r, checked) {
+  if (checked) {
+    if (!selected.value.includes(r)) selected.value.push(r)
+  } else {
+    selected.value = selected.value.filter((x) => x !== r)
+  }
+}
+async function batchRemove() {
+  if (!selected.value.length) return
+  await ElMessageBox.confirm(`确定删除选中的 ${selected.value.length} 个报告组？`, '批量删除', {
+    type: 'warning',
+  })
+  const names = selected.value.flatMap((r) => r.files.map((f) => f.name))
+  await reportApi.remove(names)
+  ElMessage.success('已删除')
+  selected.value = []
+  await load()
+}
 
 const previewVisible = ref(false)
 const previewTitle = ref('')
@@ -319,6 +377,17 @@ onActivated(load)
   color: var(--el-text-color-secondary);
 }
 
+.table-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-bottom: 12px;
+}
+.pager-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
 .report-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));

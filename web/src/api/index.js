@@ -123,11 +123,17 @@ export const projectApi = {
   remove(id) {
     return api.delete(`/projects/${id}`)
   },
+  batchRemove(ids) {
+    return api.post('/projects/batch-delete', { ids })
+  },
   assets(id) {
     return api.get(`/projects/${id}/assets`)
   },
   deleteAsset(id) {
     return api.delete(`/assets/${id}`)
+  },
+  batchDeleteAssets(ids) {
+    return api.post('/assets/batch-delete', { ids })
   },
 }
 
@@ -147,6 +153,9 @@ export const taskApi = {
   },
   remove(id) {
     return api.delete(`/tasks/${id}`)
+  },
+  batchRemove(ids) {
+    return api.post('/tasks/batch-delete', { ids })
   },
   resume(id, requirement, target) {
     return api.post(`/tasks/${id}/resume`, { requirement, target })
@@ -204,6 +213,9 @@ export const sceneApi = {
   remove(id) {
     return api.delete(`/scenes/${id}`)
   },
+  batchRemove(ids) {
+    return api.post('/scenes/batch-delete', { ids })
+  },
 }
 
 // ==================== 设置 ====================
@@ -213,6 +225,26 @@ export const settingsApi = {
   },
   save(updates) {
     return api.post('/settings/env', { updates })
+  },
+}
+
+// ==================== 外部调用 API Key ====================
+export const apiKeyApi = {
+  list() {
+    return api.get('/api-keys', { silent: true })
+  },
+  // 创建成功返回 { ok, id, name, key, scopes, prefix }，明文 key 只返回这一次
+  create(name, scopes) {
+    return api.post('/api-keys', { name, scopes })
+  },
+  remove(id) {
+    return api.delete(`/api-keys/${id}`)
+  },
+  toggle(id) {
+    return api.post(`/api-keys/${id}/toggle`)
+  },
+  logs(limit) {
+    return api.get('/api-keys/logs', { params: { limit: limit || 100 }, silent: true })
   },
 }
 
@@ -298,6 +330,9 @@ export const ragApi = {
   },
   removeEntry(id) {
     return api.delete(`/rag/entries/${id}`)
+  },
+  batchRemoveEntries(ids) {
+    return api.post('/rag/entries/batch-delete', { ids })
   },
   addEntry(title, content, category) {
     return api.post('/rag/entries', { title, content, category })

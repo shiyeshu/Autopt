@@ -19,10 +19,23 @@
         :collapse-transition="false"
         class="app-menu"
       >
-        <el-menu-item v-for="item in navItems" :key="item.path" :index="item.path">
+        <!-- 主要功能：一级平铺 -->
+        <el-menu-item v-for="item in topItems" :key="item.path" :index="item.path">
           <el-icon><component :is="item.icon" /></el-icon>
           <template #title>{{ item.label }}</template>
         </el-menu-item>
+
+        <!-- 其余功能：可折叠分组 -->
+        <el-sub-menu v-for="group in navGroups" :key="group.label" :index="group.label">
+          <template #title>
+            <el-icon><component :is="group.icon" /></el-icon>
+            <span>{{ group.label }}</span>
+          </template>
+          <el-menu-item v-for="item in group.items" :key="item.path" :index="item.path">
+            <el-icon><component :is="item.icon" /></el-icon>
+            <template #title>{{ item.label }}</template>
+          </el-menu-item>
+        </el-sub-menu>
       </el-menu>
 
       <div class="aside-footer">
@@ -107,10 +120,15 @@ import {
   Clock,
   Document,
   ChatDotRound,
-  Setting,
   UserFilled,
   Collection,
   Reading,
+  Aim,
+  Files,
+  Setting,
+  Cpu,
+  Link,
+  Lock,
   Expand,
   Fold,
   Moon,
@@ -131,18 +149,43 @@ function toggleSidebar() {
   localStorage.setItem('autopt-sidebar', collapsed.value ? '1' : '0')
 }
 
-const navItems = [
+// 主要功能：一级平铺（不分组，常驻可见）
+const topItems = [
   { path: '/', label: '仪表盘', icon: Odometer },
   { path: '/mission', label: '任务控制台', icon: Monitor },
-  { path: '/history', label: '历史会话', icon: Clock },
-  { path: '/reports', label: '报告中心', icon: Document },
-  { path: '/consult', label: '任务咨询', icon: ChatDotRound },
-  { path: '/scenes', label: '任务场景', icon: Flag },
-  { path: '/projects', label: '项目与资产', icon: Folder },
-  { path: '/skills', label: 'Skills 技能', icon: Collection },
-  { path: '/rag', label: 'RAG 知识库', icon: Reading },
-  { path: '/agents', label: 'Agent 管理', icon: UserFilled },
-  { path: '/settings', label: '系统设置', icon: Setting },
+]
+
+// 其余功能：可折叠一级分组
+const navGroups = [
+  {
+    label: '任务与情报',
+    icon: Aim,
+    items: [
+      { path: '/history', label: '历史会话', icon: Clock },
+      { path: '/reports', label: '报告中心', icon: Document },
+      { path: '/consult', label: '任务咨询', icon: ChatDotRound },
+      { path: '/scenes', label: '任务场景', icon: Flag },
+    ],
+  },
+  {
+    label: '资产与知识',
+    icon: Files,
+    items: [
+      { path: '/projects', label: '项目与资产', icon: Folder },
+      { path: '/rag', label: 'RAG 知识库', icon: Reading },
+      { path: '/skills', label: 'Skills 技能', icon: Collection },
+    ],
+  },
+  {
+    label: '系统管理',
+    icon: Setting,
+    items: [
+      { path: '/agents', label: 'Agent 管理', icon: UserFilled },
+      { path: '/settings/model', label: '模型配置', icon: Cpu },
+      { path: '/settings/external', label: '外部调用', icon: Link },
+      { path: '/settings/account', label: '账号安全', icon: Lock },
+    ],
+  },
 ]
 
 const currentTitle = computed(() => route.meta?.title || 'AutoPT')
@@ -215,9 +258,13 @@ async function onUserCommand(cmd) {
   flex: 1;
   overflow-y: auto;
 }
-.app-menu :deep(.el-menu-item) {
+.app-menu :deep(.el-menu-item),
+.app-menu :deep(.el-sub-menu__title) {
   margin: 2px 8px;
   border-radius: 8px;
+}
+.app-menu :deep(.el-sub-menu .el-menu-item) {
+  margin: 2px 8px;
 }
 .app-menu :deep(.el-menu-item.is-active) {
   background: var(--el-color-primary-light-9);

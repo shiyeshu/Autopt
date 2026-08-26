@@ -256,6 +256,22 @@ class RagStore:
         with _lock, _conn() as conn:
             conn.execute("DELETE FROM rag_entries WHERE id=?", (entry_id,))
 
+    def batch_delete_entries(self, entry_ids: list[int]) -> int:
+        """批量删除知识条目（连带向量/分词记录），返回删除条数。"""
+        ids = [int(i) for i in (entry_ids or []) if i]
+        if not ids:
+            return 0
+        marks = ",".join("?" * len(ids))
+        with _lock, _conn() as conn:
+            cur = conn.execute(f"DELETE FROM rag_entries WHERE id IN ({marks})", ids)
+            # 同步清理向量/分词（strings 由 FK 级联或这里统一删）
+            for tbl in ("rag_vectors", "rag_tokens"):
+                try:
+                    conn.execute(f"DELETE FROM {tbl} WHERE entry_id IN ({marks})", ids)
+                except Exception:
+                    pass
+            return cur.rowcount
+
     def delete_by_source_task(self, task_id: int) -> int:
         """删除指定来源任务的旧收录条目（重复收录同一任务时先清理，避免堆积）。"""
         with _lock, _conn() as conn:
