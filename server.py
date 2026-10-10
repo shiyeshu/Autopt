@@ -332,6 +332,9 @@ class MissionWorker:
         self.debate_limit = int(debate_limit or 3)
         self.engine = "legacy"
         self.shadow_review = "async" if str(shadow_review or "off").lower() == "async" else "off"
+        self.main_state = "idle"
+        self.active_action = None
+        self.budget_usage = {"rounds": 0, "tool_calls": 0, "tokens": 0}
         self.thread = None
         self.running = False
         self.status = "idle"  # idle / running / stopping / completed / failed
@@ -348,8 +351,9 @@ class MissionWorker:
             hypotheses = db.list_hypotheses(self.task_id)
             findings = db.list_findings(self.task_id)
             event_cursor = db.mission_event_cursor(self.task_id)
+            shadow_cursor = db.shadow_review_cursor(self.task_id)
         except Exception:
-            pending_reviews, active_locks, hypotheses, findings, event_cursor = [], [], [], [], 0
+            pending_reviews, active_locks, hypotheses, findings, event_cursor, shadow_cursor = [], [], [], [], 0, 0
         return {
             "running": self.running,
             "status": self.status,
@@ -362,7 +366,11 @@ class MissionWorker:
             "progress_summary": self.progress_summary,
             "engine": self.engine,
             "shadow_review": self.shadow_review,
+            "main_state": self.main_state,
+            "active_action": self.active_action,
+            "budget_usage": dict(self.budget_usage),
             "event_cursor": event_cursor,
+            "shadow_cursor": shadow_cursor,
             "pending_reviews": pending_reviews,
             "active_locks": active_locks,
             "hypotheses": hypotheses,
@@ -481,6 +489,8 @@ class MissionWorker:
                 break
             cur_round = round_base + i
             self.current_round = cur_round
+            self.main_state = "OBSERVING"
+            self.budget_usage["rounds"] = int(self.budget_usage.get("rounds", 0)) + 1
             try:
                 user_reqs = db.get_task_requirements(task_id) or ""
             except Exception:
@@ -490,6 +500,7 @@ class MissionWorker:
                 target, user_reqs, mission_history, cur_round,
                 round_base + max_rounds,
             )
+            self.main_state = "DECIDING"
             self.progress_summary = str(round_state.get("progress_summary") or "")[:80]
             self._notify()
             try:
@@ -543,6 +554,7 @@ class MissionWorker:
                 except Exception as exc:
                     self._write_log(f"[SHADOW] ⚠️ 审查调度失败: {str(exc)[:160]}")
             decision = (round_state.get("main_decision") or {}).get("decision", "continue")
+            self.main_state = "REPORTING" if decision == "report" else ("STOPPED" if decision == "stop" else "OBSERVING")
             self._write_log(f"[RESULT] ✅ Continuous unit {cur_round} 完成: {decision}")
             if decision in ("stop", "report"):
                 break

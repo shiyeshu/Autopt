@@ -88,6 +88,18 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(1, shadow_review.expire_stale_reviews(self.task_id, 20, 10))
         self.assertEqual("expired", database.list_shadow_reviews(self.task_id, limit=1)[0]["status"])
 
+    def test_shadow_scheduler_honors_minimum_interval_after_completion(self):
+        database.append_mission_event(self.task_id, "test", actor="main", payload={"n": 1})
+        review = shadow_review.schedule_if_needed(
+            self.task_id, shadow_review.ReviewPolicy(min_test_events=1, min_interval_seconds=60)
+        )
+        self.assertIsNotNone(review)
+        database.update_shadow_review(review["review_id"], "completed", {})
+        database.append_mission_event(self.task_id, "test", actor="main", payload={"n": 2})
+        self.assertIsNone(shadow_review.schedule_if_needed(
+            self.task_id, shadow_review.ReviewPolicy(min_test_events=1, min_interval_seconds=60)
+        ))
+
     def test_hypotheses_and_findings_keep_evidence_references(self):
         hyp = database.upsert_hypothesis(
             self.task_id, "hyp_sql_1", "参数可能存在 SQL 注入", "supported", ["evt_1"], "对照响应差异"

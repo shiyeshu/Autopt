@@ -2,6 +2,19 @@
 from typing import TypedDict, Annotated
 from langgraph.graph.message import add_messages
 
+
+class RuntimeState(TypedDict, total=False):
+    """Observable runtime fields shared by continuous mode and API status."""
+    contract: dict
+    main_state: str
+    event_cursor: int
+    shadow_cursor: int
+    active_action: dict | None
+    budget_usage: dict
+    hypotheses: list[dict]
+    findings: list[dict]
+    active_locks: list[dict]
+
 class PenTestState(TypedDict):
     """渗透测试全局状态"""
     # 输入参数

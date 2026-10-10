@@ -9,6 +9,7 @@ import hashlib
 import json
 import time
 import threading
+from datetime import datetime, timezone
 from dataclasses import dataclass
 
 import database as db
@@ -67,6 +68,18 @@ def schedule_if_needed(task_id: int, policy: ReviewPolicy = ReviewPolicy(),
     reviews = db.list_shadow_reviews(task_id, statuses=["queued", "running"], limit=1)
     if reviews and not force:
         return None
+    if not force and policy.min_interval_seconds > 0:
+        recent = db.list_shadow_reviews(task_id, limit=1)
+        if recent:
+            stamp = str(recent[0].get("created_at") or "")
+            try:
+                then = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if then.tzinfo is None:
+                    then = then.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - then).total_seconds() < policy.min_interval_seconds:
+                    return None
+            except (TypeError, ValueError):
+                pass
     current = db.mission_event_cursor(task_id)
     consumed = db.shadow_review_cursor(task_id)
     events = db.list_mission_events(task_id, after_cursor=consumed, limit=1000)
