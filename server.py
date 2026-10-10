@@ -329,6 +329,7 @@ class MissionWorker:
         self.scene_prompt = scene_prompt
         self.task_dir = task_dir
         self.debate_limit = int(debate_limit or 3)
+        self.engine = "legacy"
         self.thread = None
         self.running = False
         self.status = "idle"  # idle / running / stopping / completed / failed
@@ -349,6 +350,7 @@ class MissionWorker:
             "current_round": self.current_round,
             "max_rounds": self.max_rounds,
             "progress_summary": self.progress_summary,
+            "engine": self.engine,
         }
 
     def _write_log(self, text: str):
@@ -453,6 +455,48 @@ class MissionWorker:
             return True
         return False
 
+    def _run_continuous(self, target, max_rounds, task_id, project_id, mission_history, round_base):
+        """连续主线模式：一个 Agent 在测试单元内自行调用工具和完成局部验证。"""
+        from continuous_agent import run_main_unit
+        round_state = {}
+        user_reqs = ""
+        for i in range(1, max_rounds + 1):
+            if self.stop_event.is_set():
+                break
+            cur_round = round_base + i
+            self.current_round = cur_round
+            try:
+                user_reqs = db.get_task_requirements(task_id) or ""
+            except Exception:
+                user_reqs = ""
+            self._write_log(f"🔥 Continuous unit {cur_round}/{round_base + max_rounds} 开始")
+            round_state = run_main_unit(
+                target, user_reqs, mission_history, cur_round,
+                round_base + max_rounds,
+            )
+            self.progress_summary = str(round_state.get("progress_summary") or "")[:80]
+            self._notify()
+            mission_history += _build_round_history(cur_round, round_state)
+            try:
+                db.add_message(
+                    task_id, "assistant",
+                    str(round_state.get("inspector_report") or round_state.get("strategy") or ""),
+                    agent_name="连续主线", round=cur_round,
+                )
+                db.update_task(task_id, current_round=cur_round)
+            except Exception:
+                pass
+            try:
+                from task_logging import take_tool_results as _tt
+                _extract_assets_from_tool_results(project_id, task_id, _tt(task_id))
+            except Exception:
+                pass
+            decision = (round_state.get("main_decision") or {}).get("decision", "continue")
+            self._write_log(f"[RESULT] ✅ Continuous unit {cur_round} 完成: {decision}")
+            if decision in ("stop", "report"):
+                break
+        return mission_history, round_state
+
     def run(self):
         """任务主流程（worker 线程入口）。"""
         from task_logging import set_task_context
@@ -484,6 +528,14 @@ class MissionWorker:
             mission_history = resume_ctx.get("history", "") or ""
             round_base = int(resume_ctx.get("round_base") or 0)
             total_rounds = round_base + max_rounds
+
+            if self.engine == "continuous":
+                mission_history, round_state = self._run_continuous(
+                    target, max_rounds, task_id, project_id, mission_history, round_base
+                )
+                if not self.stop_event.is_set():
+                    self._finalize_report(mission_history, round_state, target, task_id, project_id)
+                return
 
             # 循环检测状态（防 AI 重复循环）
             last_signature = ""
@@ -735,7 +787,7 @@ class MissionManager:
 
     def start(self, target: str, max_rounds: int,
               project_id=None, task_title: str = "", resume_task_id=None, scene_id=None,
-              requirement: str = "", debate_limit: int = 3):
+              requirement: str = "", debate_limit: int = 3, engine: str = "legacy"):
         target = (target or "").strip()
         if not target:
             raise ValueError("目标不能为空")
@@ -838,6 +890,7 @@ class MissionManager:
             ui_log_path, core_log_path, resume_ctx, scene_prompt, str(task_dir),
             debate_limit=debate_limit,
         )
+        worker.engine = "continuous" if str(engine or "legacy").lower() == "continuous" else "legacy"
         worker.running = True
         worker.status = "running"
         with self._lock:
@@ -1062,6 +1115,7 @@ class MissionStartReq(BaseModel):
     scene_id: int | None = None
     requirement: str = ""       # 启动时注入的用户需求（续跑/新任务通用）
     debate_limit: int = 3       # 指挥官/副官谏言回炉重试上限（用户可设置）
+    engine: str = "legacy"      # legacy / continuous；迁移期默认 legacy
 
 
 class TaskInputReq(BaseModel):
@@ -1255,6 +1309,7 @@ def mission_start(req: MissionStartReq):
             scene_id=req.scene_id,
             requirement=req.requirement,
             debate_limit=req.debate_limit,
+            engine=req.engine,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
