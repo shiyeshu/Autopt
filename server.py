@@ -342,6 +342,14 @@ class MissionWorker:
         self.stop_event = threading.Event()
 
     def to_dict(self) -> dict:
+        try:
+            pending_reviews = db.list_shadow_reviews(self.task_id, statuses=["queued", "running"], limit=20)
+            active_locks = db.list_decision_locks(self.task_id, statuses=["requested", "active"])
+            hypotheses = db.list_hypotheses(self.task_id)
+            findings = db.list_findings(self.task_id)
+            event_cursor = db.mission_event_cursor(self.task_id)
+        except Exception:
+            pending_reviews, active_locks, hypotheses, findings, event_cursor = [], [], [], [], 0
         return {
             "running": self.running,
             "status": self.status,
@@ -354,6 +362,11 @@ class MissionWorker:
             "progress_summary": self.progress_summary,
             "engine": self.engine,
             "shadow_review": self.shadow_review,
+            "event_cursor": event_cursor,
+            "pending_reviews": pending_reviews,
+            "active_locks": active_locks,
+            "hypotheses": hypotheses,
+            "findings": findings,
         }
 
     def _write_log(self, text: str):

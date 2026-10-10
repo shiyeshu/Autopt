@@ -88,6 +88,22 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(1, shadow_review.expire_stale_reviews(self.task_id, 20, 10))
         self.assertEqual("expired", database.list_shadow_reviews(self.task_id, limit=1)[0]["status"])
 
+    def test_hypotheses_and_findings_keep_evidence_references(self):
+        hyp = database.upsert_hypothesis(
+            self.task_id, "hyp_sql_1", "参数可能存在 SQL 注入", "supported", ["evt_1"], "对照响应差异"
+        )
+        self.assertEqual(1, hyp["version"])
+        hyp2 = database.upsert_hypothesis(
+            self.task_id, "hyp_sql_1", "参数可能存在 SQL 注入", "refuted", ["evt_2"], "对照未复现"
+        )
+        self.assertEqual(2, hyp2["version"])
+        finding = database.upsert_finding(
+            self.task_id, "finding_1", "疑似越权", "uncertain", "high", ["evt_2"],
+            {"status": "not_retested"},
+        )
+        self.assertEqual(["evt_2"], finding["evidence_ids"])
+        self.assertEqual("uncertain", database.list_findings(self.task_id)[0]["status"])
+
 
 if __name__ == "__main__":
     unittest.main()
