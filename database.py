@@ -202,6 +202,37 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_decision_locks_task_status
                 ON decision_locks(task_id, status);
+            CREATE TABLE IF NOT EXISTS mission_hypotheses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                hypothesis_id TEXT NOT NULL,
+                claim TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                version INTEGER NOT NULL DEFAULT 1,
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                reason TEXT DEFAULT '',
+                updated_at TEXT NOT NULL,
+                UNIQUE(task_id, hypothesis_id),
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS mission_findings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                finding_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'uncertain',
+                severity TEXT DEFAULT '',
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                verification_json TEXT NOT NULL DEFAULT '{}',
+                report_refs TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                UNIQUE(task_id, finding_id),
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_hypotheses_task_status
+                ON mission_hypotheses(task_id, status);
+            CREATE INDEX IF NOT EXISTS idx_findings_task_status
+                ON mission_findings(task_id, status);
             CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
             CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
             CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project_id);
@@ -1008,6 +1039,97 @@ def list_decision_locks(task_id: int, statuses: list[str] | None = None) -> list
         item = dict(row)
         try: item["reason"] = json.loads(item.pop("reason_json") or "{}")
         except Exception: item["reason"] = {}; item.pop("reason_json", None)
+        out.append(item)
+    return out
+
+
+# ==================== 假设与发现 ====================
+def upsert_hypothesis(task_id: int, hypothesis_id: str, claim: str, status: str,
+                      evidence_ids: list[str] | None = None, reason: str = "") -> dict:
+    now = _now()
+    with _lock, _conn() as conn:
+        existing = conn.execute(
+            "SELECT version FROM mission_hypotheses WHERE task_id=? AND hypothesis_id=?",
+            (int(task_id), str(hypothesis_id)),
+        ).fetchone()
+        version = int(existing["version"] or 0) + 1 if existing else 1
+        conn.execute(
+            """INSERT INTO mission_hypotheses(task_id,hypothesis_id,claim,status,version,evidence_json,reason,updated_at)
+               VALUES(?,?,?,?,?,?,?,?)
+               ON CONFLICT(task_id,hypothesis_id) DO UPDATE SET claim=excluded.claim,
+                 status=excluded.status, version=excluded.version,
+                 evidence_json=excluded.evidence_json, reason=excluded.reason,
+                 updated_at=excluded.updated_at""",
+            (int(task_id), str(hypothesis_id), str(claim or ""), str(status or "open"),
+             version, json.dumps(evidence_ids or [], ensure_ascii=False), str(reason or ""), now),
+        )
+        row = conn.execute(
+            "SELECT * FROM mission_hypotheses WHERE task_id=? AND hypothesis_id=?",
+            (int(task_id), str(hypothesis_id)),
+        ).fetchone()
+    item = dict(row)
+    try: item["evidence_ids"] = json.loads(item.pop("evidence_json") or "[]")
+    except Exception: item["evidence_ids"] = []; item.pop("evidence_json", None)
+    return item
+
+
+def list_hypotheses(task_id: int, statuses: list[str] | None = None) -> list[dict]:
+    where, params = "task_id=?", [int(task_id)]
+    if statuses:
+        marks = ",".join("?" for _ in statuses)
+        where += f" AND status IN ({marks})"; params.extend(statuses)
+    with _lock, _conn() as conn:
+        rows = conn.execute(f"SELECT * FROM mission_hypotheses WHERE {where} ORDER BY updated_at DESC", params).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        try: item["evidence_ids"] = json.loads(item.pop("evidence_json") or "[]")
+        except Exception: item["evidence_ids"] = []; item.pop("evidence_json", None)
+        out.append(item)
+    return out
+
+
+def upsert_finding(task_id: int, finding_id: str, title: str, status: str = "uncertain",
+                   severity: str = "", evidence_ids: list[str] | None = None,
+                   verification: dict | None = None, report_refs: list[str] | None = None) -> dict:
+    now = _now()
+    with _lock, _conn() as conn:
+        conn.execute(
+            """INSERT INTO mission_findings(task_id,finding_id,title,status,severity,evidence_json,verification_json,report_refs,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(task_id,finding_id) DO UPDATE SET title=excluded.title,
+                 status=excluded.status, severity=excluded.severity,
+                 evidence_json=excluded.evidence_json, verification_json=excluded.verification_json,
+                 report_refs=excluded.report_refs, updated_at=excluded.updated_at""",
+            (int(task_id), str(finding_id), str(title or ""), str(status or "uncertain"),
+             str(severity or ""), json.dumps(evidence_ids or [], ensure_ascii=False),
+             json.dumps(verification or {}, ensure_ascii=False),
+             json.dumps(report_refs or [], ensure_ascii=False), now),
+        )
+        row = conn.execute(
+            "SELECT * FROM mission_findings WHERE task_id=? AND finding_id=?",
+            (int(task_id), str(finding_id)),
+        ).fetchone()
+    item = dict(row)
+    for raw, key, fallback in (("evidence_json", "evidence_ids", []), ("verification_json", "verification", {}), ("report_refs", "report_refs", [])):
+        try: item[key] = json.loads(item.pop(raw) or json.dumps(fallback))
+        except Exception: item[key] = fallback; item.pop(raw, None)
+    return item
+
+
+def list_findings(task_id: int, statuses: list[str] | None = None) -> list[dict]:
+    where, params = "task_id=?", [int(task_id)]
+    if statuses:
+        marks = ",".join("?" for _ in statuses)
+        where += f" AND status IN ({marks})"; params.extend(statuses)
+    with _lock, _conn() as conn:
+        rows = conn.execute(f"SELECT * FROM mission_findings WHERE {where} ORDER BY updated_at DESC", params).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        for raw, key, fallback in (("evidence_json", "evidence_ids", []), ("verification_json", "verification", {}), ("report_refs", "report_refs", [])):
+            try: item[key] = json.loads(item.pop(raw) or json.dumps(fallback))
+            except Exception: item[key] = fallback; item.pop(raw, None)
         out.append(item)
     return out
 

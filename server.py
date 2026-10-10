@@ -479,6 +479,24 @@ class MissionWorker:
             )
             self.progress_summary = str(round_state.get("progress_summary") or "")[:80]
             self._notify()
+            try:
+                parsed = round_state.get("main_decision") or {}
+                for hyp in parsed.get("hypothesis_updates") or []:
+                    if isinstance(hyp, dict) and hyp.get("id"):
+                        db.upsert_hypothesis(
+                            task_id, hyp["id"], hyp.get("claim", ""),
+                            hyp.get("status", "open"), hyp.get("evidence_ids") or [],
+                            hyp.get("reason", ""),
+                        )
+                for finding in parsed.get("findings") or []:
+                    if isinstance(finding, dict) and finding.get("id"):
+                        db.upsert_finding(
+                            task_id, finding["id"], finding.get("title") or finding.get("claim", ""),
+                            finding.get("status", "uncertain"), finding.get("severity", ""),
+                            finding.get("evidence_ids") or [], finding.get("verification") or {},
+                        )
+            except Exception as exc:
+                self._write_log(f"[MAIN] ⚠️ 结构化状态保存失败: {str(exc)[:160]}")
             mission_history += _build_round_history(cur_round, round_state)
             try:
                 db.add_message(
