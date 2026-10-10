@@ -140,6 +140,36 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_mission_events_task_cursor
                 ON mission_events(task_id, cursor);
+            CREATE TABLE IF NOT EXISTS tool_capabilities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tool_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                entrypoint TEXT NOT NULL,
+                profile_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'unknown',
+                source_event_ids TEXT NOT NULL DEFAULT '[]',
+                last_verified_at TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(tool_id, fingerprint)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_capabilities_tool
+                ON tool_capabilities(tool_id, status);
+            CREATE TABLE IF NOT EXISTS tool_adaptation_leases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lease_id TEXT NOT NULL UNIQUE,
+                tool_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                task_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'active',
+                budget_json TEXT NOT NULL DEFAULT '{}',
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_leases_lookup
+                ON tool_adaptation_leases(tool_id, fingerprint, status);
             CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
             CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
             CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project_id);
@@ -739,6 +769,115 @@ def mission_event_cursor(task_id: int) -> int:
             (int(task_id),),
         ).fetchone()
     return int(row["cursor"] or 0)
+
+
+# ==================== 本机工具能力档案 ====================
+def upsert_tool_capability(tool_id: str, fingerprint: str, entrypoint: str,
+                           profile: dict, status: str = "unknown",
+                           source_event_ids: list[str] | None = None) -> dict:
+    now = _now()
+    profile_json = json.dumps(profile or {}, ensure_ascii=False, separators=(",", ":"))
+    events_json = json.dumps(source_event_ids or [], ensure_ascii=False)
+    with _lock, _conn() as conn:
+        conn.execute(
+            """INSERT INTO tool_capabilities(
+                tool_id,fingerprint,entrypoint,profile_json,status,source_event_ids,
+                last_verified_at,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(tool_id,fingerprint) DO UPDATE SET
+                entrypoint=excluded.entrypoint, profile_json=excluded.profile_json,
+                status=excluded.status, source_event_ids=excluded.source_event_ids,
+                last_verified_at=CASE WHEN excluded.status='ready'
+                    THEN excluded.updated_at ELSE tool_capabilities.last_verified_at END,
+                updated_at=excluded.updated_at""",
+            (str(tool_id), str(fingerprint), str(entrypoint), profile_json,
+             str(status or "unknown"), events_json,
+             now if status == "ready" else "", now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM tool_capabilities WHERE tool_id=? AND fingerprint=?",
+            (str(tool_id), str(fingerprint)),
+        ).fetchone()
+    return _tool_capability_row(row)
+
+
+def _tool_capability_row(row) -> dict | None:
+    if not row:
+        return None
+    item = dict(row)
+    for key in ("profile_json", "source_event_ids"):
+        raw = item.pop(key, "{}" if key == "profile_json" else "[]")
+        try:
+            item["profile" if key == "profile_json" else "source_event_ids"] = json.loads(raw or ("{}" if key == "profile_json" else "[]"))
+        except Exception:
+            item["profile" if key == "profile_json" else "source_event_ids"] = {} if key == "profile_json" else []
+    return item
+
+
+def get_tool_capability(tool_id: str, fingerprint: str, ready_only: bool = False) -> dict | None:
+    with _lock, _conn() as conn:
+        query = "SELECT * FROM tool_capabilities WHERE tool_id=? AND fingerprint=?"
+        params = [str(tool_id), str(fingerprint)]
+        if ready_only:
+            query += " AND status='ready'"
+        row = conn.execute(query, params).fetchone()
+    return _tool_capability_row(row)
+
+
+def list_tool_capabilities(tool_id: str | None = None, status: str | None = None) -> list[dict]:
+    with _lock, _conn() as conn:
+        where, params = [], []
+        if tool_id:
+            where.append("tool_id=?"); params.append(str(tool_id))
+        if status:
+            where.append("status=?"); params.append(str(status))
+        sql = "SELECT * FROM tool_capabilities"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY updated_at DESC"
+        rows = conn.execute(sql, params).fetchall()
+    return [_tool_capability_row(r) for r in rows]
+
+
+def create_tool_adaptation_lease(tool_id: str, fingerprint: str, task_id: int | None,
+                                 budget: dict, expires_at: str, lease_id: str | None = None) -> dict:
+    import uuid
+    lease_id = lease_id or f"lease_{uuid.uuid4().hex}"
+    now = _now()
+    with _lock, _conn() as conn:
+        conn.execute(
+            """INSERT INTO tool_adaptation_leases(
+                lease_id,tool_id,fingerprint,task_id,status,budget_json,expires_at,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?)""",
+            (lease_id, str(tool_id), str(fingerprint), task_id, "active",
+             json.dumps(budget or {}, ensure_ascii=False), str(expires_at), now, now),
+        )
+    return {"lease_id": lease_id, "tool_id": str(tool_id), "fingerprint": str(fingerprint),
+            "task_id": task_id, "status": "active", "budget": budget or {},
+            "expires_at": str(expires_at), "created_at": now}
+
+
+def get_active_tool_adaptation_lease(tool_id: str, fingerprint: str) -> dict | None:
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM tool_adaptation_leases WHERE tool_id=? AND fingerprint=? AND status='active' ORDER BY id DESC LIMIT 1",
+            (str(tool_id), str(fingerprint)),
+        ).fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    try: item["budget"] = json.loads(item.pop("budget_json") or "{}")
+    except Exception: item["budget"] = {}; item.pop("budget_json", None)
+    return item
+
+
+def update_tool_adaptation_lease(lease_id: str, status: str) -> bool:
+    with _lock, _conn() as conn:
+        cur = conn.execute(
+            "UPDATE tool_adaptation_leases SET status=?, updated_at=? WHERE lease_id=?",
+            (str(status), _now(), str(lease_id)),
+        )
+        return cur.rowcount > 0
 
 
 # 初始化

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import database
 import task_logging
+import tool_capabilities
 
 
 class EventStoreTests(unittest.TestCase):
@@ -46,6 +47,27 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(2, row["payload"]["exit_code"])
         self.assertTrue((self.work_dir / "artifacts").is_dir())
         self.assertEqual(1, len(list((self.work_dir / "artifacts").glob("*.stdout.txt"))))
+
+    def test_tool_capability_requires_adaptation_before_ready(self):
+        tool = self.work_dir / "fixture_tool.exe"
+        tool.write_text("fixture-v1", encoding="utf-8")
+        profile = tool_capabilities.inspect_tool("fixture_tool", search_roots=[str(self.work_dir)])
+        self.assertEqual("unknown", profile["status"])
+        result = tool_capabilities.ensure_capability(
+            "fixture_tool", "read-only fixture probe", task_id=self.task_id,
+            search_roots=[str(self.work_dir)],
+        )
+        self.assertEqual("adapting", result["status"])
+        ready = tool_capabilities.mark_ready(
+            "fixture_tool", profile["fingerprint"], profile["entrypoint"],
+            {"purpose": ["fixture"], "output": {"formats": ["text"]}},
+        )
+        self.assertEqual("ready", ready["status"])
+        cached = tool_capabilities.ensure_capability(
+            "fixture_tool", "read-only fixture probe", task_id=self.task_id,
+            search_roots=[str(self.work_dir)],
+        )
+        self.assertEqual("ready", cached["status"])
 
 
 if __name__ == "__main__":
