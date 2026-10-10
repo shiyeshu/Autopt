@@ -318,7 +318,8 @@ class MissionWorker:
     """单个任务的执行器（独立日志文件、状态、停止事件，支持并发）。"""
 
     def __init__(self, task_id, target, max_rounds, project_id, ui_log_path,
-                 core_log_path, resume_ctx, scene_prompt, task_dir, debate_limit=3):
+                 core_log_path, resume_ctx, scene_prompt, task_dir, debate_limit=3,
+                 shadow_review: str = "off"):
         self.task_id = task_id
         self.target = target
         self.max_rounds = int(max_rounds)
@@ -330,6 +331,7 @@ class MissionWorker:
         self.task_dir = task_dir
         self.debate_limit = int(debate_limit or 3)
         self.engine = "legacy"
+        self.shadow_review = "async" if str(shadow_review or "off").lower() == "async" else "off"
         self.thread = None
         self.running = False
         self.status = "idle"  # idle / running / stopping / completed / failed
@@ -351,6 +353,7 @@ class MissionWorker:
             "max_rounds": self.max_rounds,
             "progress_summary": self.progress_summary,
             "engine": self.engine,
+            "shadow_review": self.shadow_review,
         }
 
     def _write_log(self, text: str):
@@ -491,6 +494,23 @@ class MissionWorker:
                 _extract_assets_from_tool_results(project_id, task_id, _tt(task_id))
             except Exception:
                 pass
+            if self.shadow_review == "async":
+                try:
+                    from shadow_review import schedule_if_needed, expire_stale_reviews, run_review_async
+                    expire_stale_reviews(task_id, __import__("database").mission_event_cursor(task_id))
+                    review = schedule_if_needed(task_id)
+                    if review:
+                        self._write_log(
+                            f"[SHADOW] 🕶️ 已排队异步审查 {review['review_id']} "
+                            f"(events {review['from_cursor']}..{review['to_cursor']})"
+                        )
+                        run_review_async(
+                            review, target=target,
+                            task_contract={"task_id": task_id, "target": target},
+                            main_decision=round_state.get("main_decision") or {},
+                        )
+                except Exception as exc:
+                    self._write_log(f"[SHADOW] ⚠️ 审查调度失败: {str(exc)[:160]}")
             decision = (round_state.get("main_decision") or {}).get("decision", "continue")
             self._write_log(f"[RESULT] ✅ Continuous unit {cur_round} 完成: {decision}")
             if decision in ("stop", "report"):
@@ -787,7 +807,8 @@ class MissionManager:
 
     def start(self, target: str, max_rounds: int,
               project_id=None, task_title: str = "", resume_task_id=None, scene_id=None,
-              requirement: str = "", debate_limit: int = 3, engine: str = "legacy"):
+              requirement: str = "", debate_limit: int = 3, engine: str = "legacy",
+              shadow_review: str = "off"):
         target = (target or "").strip()
         if not target:
             raise ValueError("目标不能为空")
@@ -889,6 +910,7 @@ class MissionManager:
             task_id, target, max_rounds, project_id,
             ui_log_path, core_log_path, resume_ctx, scene_prompt, str(task_dir),
             debate_limit=debate_limit,
+            shadow_review=shadow_review,
         )
         worker.engine = "continuous" if str(engine or "legacy").lower() == "continuous" else "legacy"
         worker.running = True
@@ -1116,6 +1138,7 @@ class MissionStartReq(BaseModel):
     requirement: str = ""       # 启动时注入的用户需求（续跑/新任务通用）
     debate_limit: int = 3       # 指挥官/副官谏言回炉重试上限（用户可设置）
     engine: str = "legacy"      # legacy / continuous；迁移期默认 legacy
+    shadow_review: str = "off"   # off / async；异步审查迁移期默认关闭
 
 
 class TaskInputReq(BaseModel):
@@ -1310,6 +1333,7 @@ def mission_start(req: MissionStartReq):
             requirement=req.requirement,
             debate_limit=req.debate_limit,
             engine=req.engine,
+            shadow_review=req.shadow_review,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

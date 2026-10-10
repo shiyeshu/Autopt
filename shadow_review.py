@@ -1,0 +1,184 @@
+"""只读异步影子审查调度基础设施。
+
+本阶段只负责确定性触发、快照和建议生命周期，不自动调用模型、不执行目标动作。
+后续 ShadowReviewSession 可消费 ``build_review_batch`` 返回的批次。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import threading
+from dataclasses import dataclass
+
+import database as db
+
+
+@dataclass(frozen=True)
+class ReviewPolicy:
+    min_test_events: int = 3
+    min_interval_seconds: float = 60.0
+    repeat_threshold: int = 2
+    max_staleness_events: int = 10
+
+
+def _action_fingerprint(event: dict) -> str:
+    payload = event.get("payload") or {}
+    if not isinstance(payload, dict):
+        payload = {"value": str(payload)}
+    # 去掉输出与随机 token；仅用于识别是否重复调用，不作为安全等价证明。
+    stable = {
+        "tool": payload.get("tool_id") or payload.get("tool_name"),
+        "command": payload.get("command", ""),
+        "args": payload.get("args", {}),
+    }
+    raw = json.dumps(stable, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def trigger_reasons(events: list[dict], last_review_at: float | None = None,
+                    policy: ReviewPolicy = ReviewPolicy()) -> list[str]:
+    """只根据事件判断是否值得启动审查；不调用模型。"""
+    tests = [e for e in events if e.get("kind") == "test"]
+    reasons: list[str] = []
+    if len(tests) >= policy.min_test_events:
+        reasons.append("event_interval")
+    fingerprints = [_action_fingerprint(e) for e in tests]
+    if fingerprints:
+        for fp in set(fingerprints):
+            if fingerprints.count(fp) >= policy.repeat_threshold:
+                reasons.append("repeated_action")
+                break
+    for event in events:
+        payload = event.get("payload") or {}
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("review_trigger") in {
+            "important_finding", "finish", "high_impact", "conflict", "user_request",
+        }:
+            reasons.append(str(payload["review_trigger"]))
+    # 保持顺序并去重，方便 UI 展示与测试断言。
+    return list(dict.fromkeys(reasons))
+
+
+def schedule_if_needed(task_id: int, policy: ReviewPolicy = ReviewPolicy(),
+                       force: bool = False) -> dict | None:
+    """为新事件创建一个 queued review；同一任务只允许一个 queued/running 批次。"""
+    reviews = db.list_shadow_reviews(task_id, statuses=["queued", "running"], limit=1)
+    if reviews and not force:
+        return None
+    current = db.mission_event_cursor(task_id)
+    consumed = db.shadow_review_cursor(task_id)
+    events = db.list_mission_events(task_id, after_cursor=consumed, limit=1000)
+    if not events:
+        return None
+    reasons = trigger_reasons(events, policy=policy)
+    if not reasons and not force:
+        return None
+    review = db.create_shadow_review(
+        task_id, consumed, current,
+        {"reasons": reasons or ["forced"], "event_count": len(events),
+         "policy": policy.__dict__},
+    )
+    return {**review, "events": events}
+
+
+def mark_review_output(review_id: str, output: dict, shadow_tokens: int | None = None) -> bool:
+    """保存结构化审查结果；不在这里授予阻塞权限。"""
+    return db.update_shadow_review(review_id, "completed", output, shadow_tokens)
+
+
+def expire_stale_reviews(task_id: int, current_cursor: int,
+                         max_staleness_events: int = 10) -> int:
+    """批次快照远落后时标记过期，避免旧意见阻塞新动作。"""
+    count = 0
+    for review in db.list_shadow_reviews(task_id, statuses=["queued", "running"], limit=1000):
+        if int(current_cursor) - int(review.get("to_cursor") or 0) > max_staleness_events:
+            if db.update_shadow_review(review["review_id"], "expired", {
+                "reason": "snapshot_stale", "current_cursor": current_cursor,
+            }):
+                count += 1
+    return count
+
+
+def covered_item(item: dict, covered_fingerprints: set[str]) -> bool:
+    """标记影子建议是否已被主线覆盖，避免重复自检计入收益。"""
+    suggested = item.get("suggested_check") or {}
+    raw = json.dumps(suggested, ensure_ascii=False, sort_keys=True, default=str)
+    fp = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    item["covered"] = bool(item.get("covered") or fp in covered_fingerprints)
+    item["suggestion_fingerprint"] = fp
+    return item["covered"]
+
+
+def run_review_async(review: dict, target: str = "", task_contract: dict | None = None,
+                     current_hypotheses: list[dict] | None = None,
+                     main_decision: dict | None = None, max_chars: int = 24000) -> threading.Thread:
+    """启动只读影子模型；模型没有执行工具，结果异步落库。
+
+    该函数只接收事件快照和结构化主线状态，不读取主线隐藏推理。
+    """
+    review_id = review["review_id"]
+    events = review.get("events") or db.list_mission_events(
+        int(review["task_id"]), after_cursor=int(review.get("from_cursor") or 0), limit=1000,
+    )
+
+    def worker():
+        try:
+            from langchain_core.messages import HumanMessage, SystemMessage
+            from agents import create_llm
+            compact = []
+            for event in events:
+                compact.append({
+                    "event_id": event.get("event_id"), "cursor": event.get("cursor"),
+                    "kind": event.get("kind"), "summary": event.get("summary", ""),
+                    "payload": {
+                        k: v for k, v in (event.get("payload") or {}).items()
+                        if k not in {"output", "stdout", "stderr", "command"}
+                    },
+                })
+            prompt = {
+                "target": target,
+                "task_contract": task_contract or {},
+                "events": compact,
+                "hypotheses": current_hypotheses or [],
+                "main_decision": main_decision or {},
+            }
+            system = (
+                "你是安全测试的异步影子审查 Agent。你没有执行权限，只审查共享测试事件。"
+                "寻找主线没有覆盖的高影响盲点、证据冲突、过早收尾和工具问题；"
+                "主线已经计划的对照测试必须标记 covered，不要重复建议。"
+                "只输出 JSON，不要输出命令，不要把推测写成已确认漏洞："
+                '{"items":[{"type":"blind_spot|premature_close|duplicate|evidence_conflict|tool_issue",'
+                '"claim":"...","evidence_ids":[],"covered":false,"impact":"low|medium|high",'
+                '"suggested_check":{"kind":"read_evidence|action|none","intent":"..."},'
+                '"requested_block":false}],"overall":"no_action|queue|block_local_decision"}'
+            )
+            llm = create_llm("SHADOW", temperature=0.0)
+            response = llm.invoke([
+                SystemMessage(content=system),
+                HumanMessage(content=json.dumps(prompt, ensure_ascii=False)[:max_chars]),
+            ])
+            raw = getattr(response, "content", response)
+            parsed = json.loads(str(raw or "{}"))
+            if not isinstance(parsed, dict):
+                raise ValueError("shadow output must be object")
+            items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
+            covered = set()
+            for item in items:
+                if isinstance(item, dict):
+                    covered_item(item, covered)
+            output = {"review_id": review_id, "snapshot_cursor": review.get("to_cursor"),
+                      "items": items, "overall": parsed.get("overall", "no_action")}
+            mark_review_output(review_id, output)
+            db.append_mission_event(
+                int(review["task_id"]), "observation", actor="shadow",
+                payload={"review_id": review_id, "status": "completed", "output": output},
+                summary=f"shadow review {review_id} completed",
+            )
+        except Exception as exc:
+            db.update_shadow_review(review_id, "failed", {"error": str(exc)[:500]})
+
+    thread = threading.Thread(target=worker, daemon=True, name=f"shadow-{review_id}")
+    thread.start()
+    return thread

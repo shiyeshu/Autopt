@@ -5,6 +5,7 @@ from pathlib import Path
 import database
 import task_logging
 import tool_capabilities
+import shadow_review
 
 
 class EventStoreTests(unittest.TestCase):
@@ -68,6 +69,24 @@ class EventStoreTests(unittest.TestCase):
             search_roots=[str(self.work_dir)],
         )
         self.assertEqual("ready", cached["status"])
+
+    def test_shadow_batches_are_cursored_and_stale_reviews_expire(self):
+        for n in range(3):
+            database.append_mission_event(
+                self.task_id, "test", actor="main",
+                payload={"tool_id": "fixture", "command": f"probe --n {n}"},
+            )
+        review = shadow_review.schedule_if_needed(
+            self.task_id, shadow_review.ReviewPolicy(min_test_events=3, min_interval_seconds=0)
+        )
+        self.assertIsNotNone(review)
+        self.assertEqual(0, review["from_cursor"])
+        self.assertEqual(3, review["to_cursor"])
+        # The scheduler will not create a second batch while the first is queued.
+        self.assertIsNone(shadow_review.schedule_if_needed(self.task_id))
+        database.update_shadow_review(review["review_id"], "running", {})
+        self.assertEqual(1, shadow_review.expire_stale_reviews(self.task_id, 20, 10))
+        self.assertEqual("expired", database.list_shadow_reviews(self.task_id, limit=1)[0]["status"])
 
 
 if __name__ == "__main__":

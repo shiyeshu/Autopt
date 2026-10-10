@@ -170,6 +170,38 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_tool_leases_lookup
                 ON tool_adaptation_leases(tool_id, fingerprint, status);
+            CREATE TABLE IF NOT EXISTS shadow_reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                review_id TEXT NOT NULL UNIQUE,
+                from_cursor INTEGER NOT NULL DEFAULT 0,
+                to_cursor INTEGER NOT NULL DEFAULT 0,
+                trigger_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'queued',
+                output_json TEXT NOT NULL DEFAULT '{}',
+                shadow_tokens INTEGER,
+                created_at TEXT NOT NULL,
+                completed_at TEXT DEFAULT '',
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_shadow_reviews_task_status
+                ON shadow_reviews(task_id, status, id);
+            CREATE TABLE IF NOT EXISTS decision_locks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                lock_id TEXT NOT NULL UNIQUE,
+                action_id TEXT NOT NULL,
+                requested_by TEXT NOT NULL DEFAULT 'shadow',
+                reason_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'requested',
+                resolution_event_id TEXT DEFAULT '',
+                expires_at TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_decision_locks_task_status
+                ON decision_locks(task_id, status);
             CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
             CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
             CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project_id);
@@ -878,6 +910,106 @@ def update_tool_adaptation_lease(lease_id: str, status: str) -> bool:
             (str(status), _now(), str(lease_id)),
         )
         return cur.rowcount > 0
+
+
+# ==================== 异步影子审查 ====================
+def create_shadow_review(task_id: int, from_cursor: int, to_cursor: int,
+                         trigger: dict, review_id: str | None = None) -> dict:
+    import uuid
+    review_id = review_id or f"rev_{uuid.uuid4().hex}"
+    now = _now()
+    with _lock, _conn() as conn:
+        conn.execute(
+            """INSERT INTO shadow_reviews(task_id,review_id,from_cursor,to_cursor,
+                trigger_json,status,output_json,created_at)
+                VALUES(?,?,?,?,?,'queued','{}',?)""",
+            (int(task_id), review_id, int(from_cursor), int(to_cursor),
+             json.dumps(trigger or {}, ensure_ascii=False), now),
+        )
+    return {"task_id": int(task_id), "review_id": review_id, "from_cursor": int(from_cursor),
+            "to_cursor": int(to_cursor), "trigger": trigger or {}, "status": "queued",
+            "output": {}, "created_at": now}
+
+
+def update_shadow_review(review_id: str, status: str, output: dict | None = None,
+                         shadow_tokens: int | None = None) -> bool:
+    terminal = status in ("completed", "expired", "failed", "cancelled")
+    with _lock, _conn() as conn:
+        cur = conn.execute(
+            """UPDATE shadow_reviews SET status=?, output_json=?, shadow_tokens=?,
+                completed_at=? WHERE review_id=?""",
+            (str(status), json.dumps(output or {}, ensure_ascii=False), shadow_tokens,
+             _now() if terminal else "", str(review_id)),
+        )
+        return cur.rowcount > 0
+
+
+def list_shadow_reviews(task_id: int, statuses: list[str] | None = None,
+                         limit: int = 100) -> list[dict]:
+    params: list = [int(task_id)]
+    where = "task_id=?"
+    if statuses:
+        marks = ",".join("?" for _ in statuses)
+        where += f" AND status IN ({marks})"
+        params.extend(str(x) for x in statuses)
+    params.append(max(1, min(int(limit or 100), 1000)))
+    with _lock, _conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM shadow_reviews WHERE {where} ORDER BY id DESC LIMIT ?", params,
+        ).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        for raw, key in (("trigger_json", "trigger"), ("output_json", "output")):
+            try: item[key] = json.loads(item.pop(raw) or "{}")
+            except Exception: item[key] = {}; item.pop(raw, None)
+        out.append(item)
+    return out
+
+
+def shadow_review_cursor(task_id: int) -> int:
+    """仅成功完成的批次推进已消费游标；失败/过期不冒充已审查。"""
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(to_cursor),0) AS cursor FROM shadow_reviews WHERE task_id=? AND status='completed'",
+            (int(task_id),),
+        ).fetchone()
+    return int(row["cursor"] or 0)
+
+
+def create_decision_lock(task_id: int, action_id: str, reason: dict,
+                         expires_at: str = "", requested_by: str = "shadow") -> dict:
+    import uuid
+    lock_id = f"lock_{uuid.uuid4().hex}"
+    now = _now()
+    with _lock, _conn() as conn:
+        conn.execute(
+            """INSERT INTO decision_locks(task_id,lock_id,action_id,requested_by,
+                reason_json,status,expires_at,created_at,updated_at)
+                VALUES(?,?,?,?,?,'requested',?,?,?)""",
+            (int(task_id), lock_id, str(action_id), str(requested_by),
+             json.dumps(reason or {}, ensure_ascii=False), str(expires_at), now, now),
+        )
+    return {"task_id": int(task_id), "lock_id": lock_id, "action_id": str(action_id),
+            "requested_by": requested_by, "reason": reason or {}, "status": "requested",
+            "expires_at": expires_at, "created_at": now}
+
+
+def list_decision_locks(task_id: int, statuses: list[str] | None = None) -> list[dict]:
+    where, params = "task_id=?", [int(task_id)]
+    if statuses:
+        marks = ",".join("?" for _ in statuses)
+        where += f" AND status IN ({marks})"
+        params.extend(statuses)
+    with _lock, _conn() as conn:
+        rows = conn.execute(f"SELECT * FROM decision_locks WHERE {where} ORDER BY id DESC", params).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        try: item["reason"] = json.loads(item.pop("reason_json") or "{}")
+        except Exception: item["reason"] = {}; item.pop("reason_json", None)
+        out.append(item)
+    return out
 
 
 # 初始化

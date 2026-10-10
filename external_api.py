@@ -220,6 +220,8 @@ class MissionStartReq(BaseModel):
     project_name: str = ""        # 按名归属项目（不存在自动创建）
     task_title: str = ""
     wait_ms: int = 0              # >0 时同步等待至完成/失败/停止或超时
+    engine: str = "legacy"
+    shadow_review: str = "off"
 
 
 class MissionInputReq(BaseModel):
@@ -261,6 +263,8 @@ def start_mission(req: MissionStartReq, _rec: dict = Depends(require_scope("miss
             scene_id=req.scene_id,
             requirement=(req.requirement or "").strip(),
             debate_limit=int(req.debate_limit or 3),
+            engine=req.engine,
+            shadow_review=req.shadow_review,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
