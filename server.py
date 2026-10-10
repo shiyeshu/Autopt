@@ -704,7 +704,17 @@ class MissionWorker:
             # 模块5: 更新任务状态（历史会话用）
             try:
                 if task_id:
-                    status = "stopped" if self.stop_event.is_set() else "completed"
+                    # 清理阶段不得覆盖 failed/completed 等已确定终态。
+                    # 旧逻辑只看 stop_event，会把异常任务写成 completed。
+                    if self.stop_event.is_set() or self.status == "stopping":
+                        status = "stopped"
+                    elif self.status == "failed":
+                        status = "failed"
+                    elif self.status == "completed":
+                        status = "completed"
+                    else:
+                        # 正常离开主循环但报告节点未显式设置状态时，保持历史兼容。
+                        status = "completed"
                     db.update_task(task_id, status=status)
             except Exception:
                 pass

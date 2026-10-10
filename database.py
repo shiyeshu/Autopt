@@ -122,6 +122,24 @@ def init_db():
                 status INTEGER DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS mission_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                event_id TEXT NOT NULL UNIQUE,
+                cursor INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                actor TEXT NOT NULL DEFAULT 'system',
+                parent_action_id TEXT DEFAULT '',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                summary TEXT DEFAULT '',
+                artifact_dir TEXT DEFAULT '',
+                content_sha256 TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(task_id, cursor),
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_mission_events_task_cursor
+                ON mission_events(task_id, cursor);
             CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
             CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
             CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project_id);
@@ -622,6 +640,105 @@ def list_api_call_logs(limit: int = 100) -> list[dict]:
             "SELECT * FROM call_logs ORDER BY id DESC LIMIT ?", (int(limit),)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+# ==================== 追加式任务事件（多消费者游标） ====================
+def append_mission_event(task_id: int, kind: str, actor: str = "system",
+                         payload: dict | None = None, summary: str = "",
+                         parent_action_id: str = "", artifact_dir: str = "",
+                         content_sha256: str = "", event_id: str | None = None) -> dict:
+    """追加任务事件并分配单调 cursor。
+
+    事件只追加不覆盖；消费者通过 ``list_mission_events(after_cursor=...)``
+    各自读取，不能再使用会 pop 共享列表的 take_* 作为事实来源。
+    """
+    if not task_id:
+        raise ValueError("task_id is required")
+    import uuid
+    event_id = event_id or f"evt_{uuid.uuid4().hex}"
+    payload_json = json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":"))
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(cursor), 0) AS cursor FROM mission_events WHERE task_id=?",
+            (int(task_id),),
+        ).fetchone()
+        cursor = int(row["cursor"] or 0) + 1
+        now = _now()
+        conn.execute(
+            """INSERT INTO mission_events(
+                task_id,event_id,cursor,kind,actor,parent_action_id,payload_json,
+                summary,artifact_dir,content_sha256,created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (int(task_id), event_id, cursor, str(kind or "observation"),
+             str(actor or "system"), str(parent_action_id or ""), payload_json,
+             str(summary or ""), str(artifact_dir or ""),
+             str(content_sha256 or ""), now),
+        )
+    return {
+        "task_id": int(task_id), "event_id": event_id, "cursor": cursor,
+        "kind": str(kind or "observation"), "actor": str(actor or "system"),
+        "parent_action_id": str(parent_action_id or ""),
+        "payload": payload or {}, "summary": str(summary or ""),
+        "artifact_dir": str(artifact_dir or ""),
+        "content_sha256": str(content_sha256 or ""), "created_at": now,
+    }
+
+
+def list_mission_events(task_id: int, after_cursor: int = 0,
+                        limit: int = 100, kinds: list[str] | None = None) -> list[dict]:
+    """按任务游标读取事件；读取不会删除事件，支持主线/影子/资产等多消费者。"""
+    if not task_id:
+        return []
+    limit = max(1, min(int(limit or 100), 1000))
+    params: list = [int(task_id), int(after_cursor or 0)]
+    where = "task_id=? AND cursor>?"
+    if kinds:
+        marks = ",".join("?" for _ in kinds)
+        where += f" AND kind IN ({marks})"
+        params.extend(str(k) for k in kinds)
+    params.append(limit)
+    with _lock, _conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM mission_events WHERE {where} ORDER BY cursor ASC LIMIT ?",
+            params,
+        ).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["payload"] = json.loads(item.pop("payload_json") or "{}")
+        except Exception:
+            item["payload"] = {}
+            item.pop("payload_json", None)
+        out.append(item)
+    return out
+
+
+def get_mission_event(task_id: int, event_id: str) -> dict | None:
+    """按 event_id 获取单条事件，供按需读取原始工件的权限检查使用。"""
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM mission_events WHERE task_id=? AND event_id=?",
+            (int(task_id), str(event_id)),
+        ).fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    try:
+        item["payload"] = json.loads(item.pop("payload_json") or "{}")
+    except Exception:
+        item["payload"] = {}
+        item.pop("payload_json", None)
+    return item
+
+
+def mission_event_cursor(task_id: int) -> int:
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(cursor), 0) AS cursor FROM mission_events WHERE task_id=?",
+            (int(task_id),),
+        ).fetchone()
+    return int(row["cursor"] or 0)
 
 
 # 初始化

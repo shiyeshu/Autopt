@@ -1679,7 +1679,7 @@ def inspector_node(state: PenTestState) -> PenTestState:
     exec_result = str(state.get("execution_result") or "").strip()
     evidence_lines = []
     try:
-        from task_logging import get_task_id as _gtid, take_tool_results as _ttr
+        from task_logging import get_task_id as _gtid, peek_tool_results as _ttr
         tid = _gtid()
         if tid:
             for tool_name, args, output in _ttr(tid) or []:

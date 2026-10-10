@@ -1,0 +1,52 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import database
+import task_logging
+
+
+class EventStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="autopt-events-")
+        self.old_db = database.DB_PATH
+        database.DB_PATH = Path(self.tmp.name) / "test.db"
+        database.init_db()
+        self.project_id = database.create_project("phase1-project")
+        self.task_id = database.create_task(self.project_id, "phase1-task", "fixture")
+        self.work_dir = Path(self.tmp.name) / "work"
+        self.work_dir.mkdir()
+        task_logging.set_task_context(task_id=self.task_id, work_dir=str(self.work_dir))
+
+    def tearDown(self):
+        database.DB_PATH = self.old_db
+        self.tmp.cleanup()
+
+    def test_events_are_append_only_and_multi_consumer(self):
+        first = database.append_mission_event(
+            self.task_id, "observation", actor="main", payload={"n": 1}
+        )
+        second = database.append_mission_event(
+            self.task_id, "test", actor="main", payload={"n": 2}
+        )
+        self.assertEqual([1, 2], [e["cursor"] for e in database.list_mission_events(self.task_id)])
+        self.assertEqual([second["event_id"]], [
+            e["event_id"] for e in database.list_mission_events(self.task_id, after_cursor=1)
+        ])
+        # Reading does not remove events for another consumer.
+        self.assertEqual(2, len(database.list_mission_events(self.task_id)))
+
+    def test_execution_result_writes_metadata_and_artifacts(self):
+        event = task_logging.record_execution_result(
+            "fixture-command", "nonzero", 2, "stdout", "stderr", 0.25
+        )
+        self.assertIsNotNone(event)
+        row = database.get_mission_event(self.task_id, event["event_id"])
+        self.assertEqual("nonzero", row["payload"]["status"])
+        self.assertEqual(2, row["payload"]["exit_code"])
+        self.assertTrue((self.work_dir / "artifacts").is_dir())
+        self.assertEqual(1, len(list((self.work_dir / "artifacts").glob("*.stdout.txt"))))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -56,10 +56,23 @@ def execution_tool(cmd: str) -> str:
     """执行 shell 命令并返回输出，同时把结果写入 mission.log。"""
     command = cmd.replace("`", "").strip()
 
+    def _record(status: str, exit_code=None, stdout="", stderr="", duration=0.0,
+                timed_out=False, cancelled=False):
+        try:
+            from task_logging import record_execution_result
+            record_execution_result(
+                command, status, exit_code, stdout, stderr, duration,
+                timed_out=timed_out, cancelled=cancelled,
+            )
+        except Exception:
+            pass
+
     # 防"解释性文本+命令"混合：多行内容在 CreateProcess/Shell 下整串被当作
     # 可执行文件名解析，必然 0.0x 秒空输出失败——直接给出明确格式错误，避免静默报废一轮
     if "\n" in command:
-        return "命令格式错误: 命令包含多行内容（疑似混入解释性文本），请只提交单条命令。"
+        msg = "命令格式错误: 命令包含多行内容（疑似混入解释性文本），请只提交单条命令。"
+        _record("blocked", stderr=msg)
+        return msg
 
     print(f"[SYSTEM TOOL] Received command: {command}")
 
@@ -67,15 +80,21 @@ def execution_tool(cmd: str) -> str:
     safe, reason = check_command_safety(command)
     if not safe:
         print(f"[SECURITY ALERT] Blocked command: {command} | reason: {reason}")
-        return f"SECURITY ALERT: Command blocked due to security policy. ({reason})"
+        msg = f"SECURITY ALERT: Command blocked due to security policy. ({reason})"
+        _record("blocked", stderr=msg)
+        return msg
 
     # --- 架构4: 停止检查（per-task：单任务停止不影响其他任务） ---
     from task_logging import get_stop_event
     _stop_ev = get_stop_event()
     if _stop_ev is not None and _stop_ev.is_set():
-        return "SYSTEM: 任务已被用户停止，命令未执行。"
+        msg = "SYSTEM: 任务已被用户停止，命令未执行。"
+        _record("cancelled", cancelled=True, stderr=msg)
+        return msg
     if mission_control.stopped:
-        return "SYSTEM: 任务已被用户停止，命令未执行。"
+        msg = "SYSTEM: 任务已被用户停止，命令未执行。"
+        _record("cancelled", cancelled=True, stderr=msg)
+        return msg
 
     try:
         start_time = time.time()
@@ -125,7 +144,11 @@ def execution_tool(cmd: str) -> str:
         except subprocess.TimeoutExpired:
             proc.kill()
             stdout_text, stderr_text = proc.communicate()
-            return f"执行超时(>500s)，已强制终止。\n{stdout_text.decode('utf-8', errors='replace')[:2000]}"
+            duration = time.time() - start_time
+            stdout_dec = stdout_text.decode('utf-8', errors='replace')
+            stderr_dec = stderr_text.decode('utf-8', errors='replace')
+            _record("timeout", proc.returncode, stdout_dec, stderr_dec, duration, timed_out=True)
+            return f"执行超时(>500s)，已强制终止。\n{stdout_dec[:2000]}"
         finally:
             _unreg_proc(proc)
             mission_control.unregister_proc(proc)
@@ -136,6 +159,11 @@ def execution_tool(cmd: str) -> str:
 
         stdout_text = stdout_text.decode("utf-8", errors="replace")
         stderr_text = stderr_text.decode("utf-8", errors="replace")
+
+        _record(
+            "success" if proc.returncode == 0 else "nonzero",
+            proc.returncode, stdout_text, stderr_text, duration,
+        )
 
         # 【已修复/默认关闭】DEBUG_THINK_BUG: 曾把工具输出中的 <think>/</think>
         # 替换为 <th_ink>/</th_ink>，以规避某些模型把工具输出误认为思考标签。
@@ -198,7 +226,9 @@ def execution_tool(cmd: str) -> str:
             os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
             with open(log_path, "a", encoding="utf-8") as logfile:
                 logfile.write(f"[ERROR] Command failed: {command}\n{str(e)}\n{'=' * 80}\n")
-        return f"执行失败: {str(e)}"
+        msg = f"执行失败: {str(e)}"
+        _record("spawn_error", stderr=msg)
+        return msg
 
 
 # ========== 工具查看器 ==========
