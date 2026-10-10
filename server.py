@@ -244,6 +244,14 @@ def _merge_trace_lines(lines: list) -> list:
     return merged
 
 
+# ---------------------------------------------------------------------------
+# 完成契约协议：结束条件完全由"场景提示词"定义（场景作者在场景文案里写完成标准），
+# strategist 达成后在策略末尾输出 COMPLETION_MARKER，引擎据此提前收尾。
+# 不依赖任何中文关键词/证据正则检测。
+# ---------------------------------------------------------------------------
+from task_logging import COMPLETION_MARKER
+
+
 def _build_round_history(cur_round: int, round_state: dict) -> str:
     """本轮完整四件套（策略/需求/命令/结果）+ 验证结论全文 → 追加进 mission_history。
 
@@ -256,6 +264,8 @@ def _build_round_history(cur_round: int, round_state: dict) -> str:
         parts.append(f"[副官校验后指令]\n{round_state['deputy_requirement']}")
     if round_state.get("operator_command"):
         parts.append(f"[执行命令]\n{round_state['operator_command']}")
+    if round_state.get("script_engine_result"):
+        parts.append(f"[脚本引擎结果]\n{round_state['script_engine_result']}")
     if round_state.get("execution_result"):
         parts.append(f"[执行结果]\n{str(round_state['execution_result'])}")
     if round_state.get("inspector_report"):
@@ -265,13 +275,13 @@ def _build_round_history(cur_round: int, round_state: dict) -> str:
 
 
 def _get_compress_config() -> dict:
-    """读取会话压缩配置（DB settings，默认: 最小轮次30 / 阈值60% / 开启）。"""
+    """读取会话压缩配置（DB settings，默认: 最小轮次3 / 窗口比例40% / 开启，滚动触发）。"""
     try:
         enabled = str(db.get_setting("COMPRESS_ENABLED", "true")).lower() in ("1", "true", "yes", "on")
-        min_rounds = int(db.get_setting("COMPRESS_MIN_ROUNDS", 30) or 30)
-        threshold_pct = float(db.get_setting("COMPRESS_THRESHOLD_PCT", 60) or 60)
+        min_rounds = int(db.get_setting("COMPRESS_MIN_ROUNDS", 3) or 3)
+        threshold_pct = float(db.get_setting("COMPRESS_THRESHOLD_PCT", 40) or 40)
     except Exception:
-        enabled, min_rounds, threshold_pct = True, 30, 60.0
+        enabled, min_rounds, threshold_pct = True, 3, 40.0
     return {"enabled": enabled, "min_rounds": min_rounds, "threshold_pct": threshold_pct}
 
 
@@ -325,6 +335,7 @@ class MissionWorker:
         self.current_report = {"md": "", "html": ""}
         self.last_error = ""
         self.current_round = 0
+        self.progress_summary = ""  # 验证官单行进度摘要（前端实时展示）
         self.stop_event = threading.Event()
 
     def to_dict(self) -> dict:
@@ -337,6 +348,7 @@ class MissionWorker:
             "task_id": self.task_id,
             "current_round": self.current_round,
             "max_rounds": self.max_rounds,
+            "progress_summary": self.progress_summary,
         }
 
     def _write_log(self, text: str):
@@ -459,7 +471,7 @@ class MissionWorker:
         try:
             if not os.environ.get("OPENAI_API_KEY") and not any(
                 os.environ.get(f"{role}_API_KEY")
-                for role in ["STRATEGIST", "DEPUTY", "OPERATOR", "AUDITOR"]
+                for role in ["STRATEGIST", "DEPUTY", "OPERATOR", "INSPECTOR"]
             ):
                 raise ValueError("API Keys not found!")
 
@@ -512,6 +524,8 @@ class MissionWorker:
                     "deputy_advice": "",
                     "debate_count": 0,
                     "operator_command": "",
+                    "script_request": "",
+                    "script_engine_result": "",
                     "execution_result": "",
                     "inspector_report": "",
                     "final_report": "",
@@ -519,6 +533,10 @@ class MissionWorker:
                 }
 
                 round_state = assault_graph.invoke(state)
+
+                # 验证官进度摘要 → 任务状态实时广播（前端"进度与资产图谱"展示）
+                self.progress_summary = str(round_state.get("progress_summary") or "").strip()
+                self._notify()
 
                 # 循环检测: 策略/命令签名连续相同 → 注入"停止重复"系统提示
                 strategy_text = str(round_state.get("strategy", "") or "").strip()
@@ -557,11 +575,12 @@ class MissionWorker:
                     self._write_log("⚠️ 检测到连续多轮无输出，已注入系统提示")
                     no_progress_count = 0
 
-                # 指挥官收尾判断：strategist 明确建议收尾时提前结束循环
-                if any(k in strategy_text for k in ("建议收尾", "收尾总结", "任务完成", "结束任务", "进入总结")):
-                    self._write_log("🎯 指挥官判断任务已达收尾条件，提前结束循环")
+                # 完成契约：场景提示词定义完成标准；strategist 达成后在策略末尾输出 COMPLETION_MARKER，
+                # 引擎据此提前收尾（不依赖任何中文关键词/证据检测）。
+                if COMPLETION_MARKER in strategy_text:
+                    self._write_log("🎯 场景完成标准达成（收到完成标志），进入收尾")
                     mission_history += (
-                        f"\n[Round {cur_round} 指挥官收尾决策]\n{strategy_text}"
+                        f"\n[Round {cur_round} 指挥官完成决策]\n{strategy_text}"
                     )
                     # 完整记录本轮产出后跳出（报告由循环外统一生成一次，避免重复）
                     mission_history += _build_round_history(cur_round, round_state)
@@ -570,26 +589,32 @@ class MissionWorker:
                 # 跨轮累积: 本轮完整四件套全文追加进 mission_history（不摘要不截断）
                 mission_history += _build_round_history(cur_round, round_state)
 
-                # 会话压缩：总轮次超过最小阈值 且 当前轮次超过百分比阈值时，
-                # 用 LLM（compressor 角色）把早期轮次压缩为保留重点的摘要（近 40% 轮次保留全文）。
-                # 只压缩一次（_compressed_rounds 记录已压缩轮次数），失败时保留原文。
+                # 会话压缩（滚动）：累计达到 min_rounds 后开始，每 min_rounds 轮压缩一次——
+                # 早期轮次压缩为要点摘要，保留最近 keep_recent 轮全文（兼容续跑历史块）。
+                # 触发只依赖已发生的 cur_round，不再绑定 total_rounds 上限比例（小轮数/提前收尾也能压）。
                 if (
                     compress_cfg["enabled"]
-                    and total_rounds > compress_cfg["min_rounds"]
-                    and cur_round > total_rounds * compress_cfg["threshold_pct"] / 100.0
-                    and not getattr(self, "_compressed_rounds", 0)
+                    and cur_round >= compress_cfg["min_rounds"]
+                    and cur_round - int(getattr(self, "_last_compressed_round", 0)) >= compress_cfg["min_rounds"]
                 ):
-                    compress_until = int(total_rounds * (1 - compress_cfg["threshold_pct"] / 100.0))
-                    blocks = re.split(r"(?m)(?=^===== Round \d+ )", mission_history)
+                    keep_recent = max(3, int(round(cur_round * compress_cfg["threshold_pct"] / 100.0)))
+                    compress_until = cur_round - keep_recent
+                    blocks = re.split(r"(?m)(?=^(?:===== Round \d+ |\[历史任务 Round \d+\]))", mission_history)
                     old_blocks, new_parts = [], []
                     for blk in blocks:
-                        m = re.match(r"^===== Round (\d+) ", blk.strip())
+                        stripped = blk.strip()
+                        m = re.match(r"^===== Round (\d+) ", stripped)
+                        m2 = re.match(r"^\[历史任务 Round (\d+)\]", stripped)
                         if m and int(m.group(1)) <= compress_until and "完整记录" in blk:
+                            old_blocks.append(blk)
+                        elif m2 and int(m2.group(1)) <= compress_until:
                             old_blocks.append(blk)
                         else:
                             new_parts.append(blk)
                     if old_blocks:
-                        self._write_log(f"🗜️ 会话压缩: 调用压缩专家提炼前 {len(old_blocks)} 轮重点...")
+                        self._write_log(
+                            f"🗜️ 会话压缩: 调用压缩专家提炼 {len(old_blocks)} 个历史块（Round ≤{compress_until}，保留最近 {keep_recent} 轮全文）..."
+                        )
                         import agents as _agents
                         summary = _agents.summarize_history("".join(old_blocks))
                         if summary:
@@ -599,8 +624,10 @@ class MissionWorker:
                                 + "\n"
                                 + "".join(new_parts)
                             )
-                            self._compressed_rounds = len(old_blocks)
-                            self._write_log(f"✅ 会话压缩完成: {len(old_blocks)} 轮 → 重点摘要")
+                            self._last_compressed_round = cur_round
+                            self._write_log(
+                                f"✅ 会话压缩完成: {len(old_blocks)} 个历史块 → 重点摘要（保留最近 {keep_recent} 轮全文）"
+                            )
 
                 # 模块5(修复): 每轮保存完整上下文到历史
                 try:
@@ -614,6 +641,8 @@ class MissionWorker:
                             round_parts.append(f"命令: {round_state['operator_command']}")
                         if round_state.get("execution_result"):
                             round_parts.append(f"结果: {str(round_state['execution_result'])}")
+                        if round_state.get("progress_summary"):
+                            round_parts.append(f"进度: {str(round_state['progress_summary']).strip()}")
                         if round_parts:
                             db.add_message(task_id, "assistant", "\n".join(round_parts), agent_name="任务轮次", round=cur_round)
                             db.update_task(task_id, current_round=cur_round)
@@ -738,13 +767,17 @@ class MissionManager:
         except Exception:
             pass
 
-        # 功能优化5: 任务专属工作目录
+        # P0-2: 任务专属工作目录（短 task_id 命名，杜绝域名截断歧义；写入 .target 记录原始目标）
         try:
             import agents as _agents
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            safe_target = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(target)).strip("_")[:40] or "target"
-            task_dir = config.PROJECT_ROOT / "task_workspace" / f"{ts}_{safe_target}"
+            task_dir = config.PROJECT_ROOT / "task_workspace" / f"task_{task_id}"
             task_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                target_file = task_dir / ".target"
+                if not target_file.exists():
+                    target_file.write_text(str(target), encoding="utf-8")
+            except Exception:
+                pass
             _agents.set_task_work_dir(str(task_dir))
         except Exception:
             task_dir = config.PROJECT_ROOT / "task_workspace"

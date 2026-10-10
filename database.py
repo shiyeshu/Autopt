@@ -681,19 +681,17 @@ _BUILTIN_SCENES = [
          "- 尊重演练规则，不搞破坏性 DoS"),
         ("CTF模式", "CTF 竞赛场景，优先使用 CTF 相关知识解题",
          "【任务场景：CTF 竞赛（解题模式）】\n"
-         "本场景为 CTF（Capture The Flag）竞赛题目，目标是获取 flag（通常形如 flag{...} / ctf{...}）。\n"
-         "■ 核心思路：\n"
-         "- 出题人思维：识别题目类型（Web/Misc/Crypto/Reverse/Pwn），针对性找考点\n"
-         "- Web 常见考点：文件包含（LFI/RFI）、命令注入、反序列化（PHP/Java/Python）、"
-         "SSTI 模板注入、SQL 注入（报错/盲注）、XXE、文件上传绕过、JWT/会话伪造、"
-         "git 源码泄露（.git/）、备份文件、源码注释信息泄露\n"
-         "- Misc：隐写（图片/音频/流量包）、编码（Base64/Hex/Rot）、取证\n"
-         "- 拿到 flag 即胜利，不必追求完整攻击链\n"
-         "■ 测试风格：\n"
-         "- 快速信息收集（源码、注释、响应头、常见敏感路径）\n"
-         "- 优先尝试常见考点再深入；发现 flag 格式内容立即记录\n"
-         "■ 报告要求：\n"
-         "- 记录解题步骤与最终 flag"),
+         "本场景为 CTF（Capture The Flag）竞赛题目，目标是获取 flag（通常形如 flag{...} / ctf{...}），拿到即胜利。\n"
+         "■ 决策原则（根据现场信息自行判断，不预设固定步骤）：\n"
+         "- 信息优先：优先做信息密度最高、成本最低的观察——主页原文、响应头、报错信息、页面注释、"
+         "源码类入口（如 .phps/.bak/.git/备份文件等）；根据观察到的东西判断考点，再决定下一步。\n"
+         "- 证据驱动：拿到源码或关键证据时，先读它、从证据反推考点并构造针对性请求，单发验证；"
+         "只有证据不足时才考虑扩大探测面，目录/口令爆破等重开销动作宜在确有必要时进行。\n"
+         "- 克制开销：默认低频小批量；确需重复/批量请求时一次性脚本化完成，不做散弹式手工重试。\n"
+         "- 环境失效判定：若此前已有正常响应（如 200），近期却全路径 404/超时，先少量复核，确认为环境失效后果断收尾，不空耗轮次。\n"
+         "■ 参考考点（提示，非必走流程）：文件包含、命令注入、反序列化、SSTI、SQL 注入、XXE、上传绕过、"
+         "JWT/会话伪造、源码泄露；Misc 常见编码与隐写。\n"
+         "■ 报告要求：记录解题步骤与最终 flag；未解出时如实说明已确认事实与受阻原因。"),
 ]
 
 for _name, _desc, _prompt in _BUILTIN_SCENES:
@@ -729,7 +727,6 @@ _CONFIG_KEYS = [
     "STRATEGIST_MODEL", "STRATEGIST_API_KEY", "STRATEGIST_BASE_URL",
     "DEPUTY_MODEL", "DEPUTY_API_KEY", "DEPUTY_BASE_URL",
     "OPERATOR_MODEL", "OPERATOR_API_KEY", "OPERATOR_BASE_URL",
-    "AUDITOR_MODEL", "AUDITOR_API_KEY", "AUDITOR_BASE_URL",
     "INSPECTOR_MODEL", "INSPECTOR_API_KEY", "INSPECTOR_BASE_URL",
     "HTML_REPORTER_MODEL", "HTML_REPORTER_API_KEY", "HTML_REPORTER_BASE_URL",
 ]

@@ -299,6 +299,9 @@ def whois_lookup_tool(domain: str) -> str:
 
 
 # 内置工具列表（方便一次性注册/绑定）
+# 【P0-3 废弃说明】以下内置网络工具已不注入任何 Agent 工具集：HTTP 侦察/下载统一走 curl/httpx
+# 执行通道，DNS/端口/WHOIS 用系统命令或专业工具。本清单保留仅为兼容其他模块引用（如资产提取判名），
+# 不再参与 agent 装配（agents.py 的 BUILTIN_TOOLS 合并已显式跳过这些工具）。
 BUILTIN_TOOLS = [
     http_get_tool,
     http_post_tool,

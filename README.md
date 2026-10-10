@@ -5,7 +5,7 @@
 [![Python Version](https://img.shields.io/badge/python-3.9+-blue.svg)](https://python.org)
 [![Framework](https://img.shields.io/badge/LangGraph-1.0+-green.svg)](https://langchain-ai.github.io/langgraph/)
 [![Frontend](https://img.shields.io/badge/前端-Vue3%20%2B%20Element%20Plus-orange.svg)](https://vuejs.org)
-[![License](https://img.shields.io/badge/license-MIT-orange.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-WPRPSL%20v1.2-blue.svg)](LICENSE)
 
 > ⚠️ **安全声明**：本工具仅限**授权环境**下使用。未经授权的渗透测试可能违反法律。使用本工具造成的任何后果由使用者自行承担，详见 [LICENSE](LICENSE)。
 
@@ -115,4 +115,23 @@ autopt/
 
 ## 📄 许可证
 
-[MIT](LICENSE) + 安全使用条款。本工具仅用于授权安全测试。
+本项目采用 **劳动人民权益保护源码许可 v1.2**（Working People's Rights Protection Source License v1.2），完整条款见 [LICENSE](LICENSE)。
+
+> ⚠️ 该许可**不是 OSI 批准的开源许可证**，也不是 FSF 定义的自由软件许可证：它在 Copyleft 基础上叠加了劳动保护条件，属于**源码可用（source-available）**许可，会限制部分商业化与生产部署场景。商用、对外托管或以任何形式提供生产部署前，请务必通读全文。
+
+采用该许可即意味着遵守以下配套文件：
+
+| 文件 | 作用 |
+| --- | --- |
+| [LICENSE](LICENSE) | 主许可证（含附录 A 文本来源说明、附录 B 安全使用条款） |
+| [DEPLOYMENT-COVENANT.md](DEPLOYMENT-COVENANT.md) | 劳动者保全部署承诺书，生产部署前置条件（LICENSE 第 6.1 条） |
+| [TRADEMARK-POLICY.md](TRADEMARK-POLICY.md) | 商标与名称使用政策（LICENSE 第 10 条） |
+| [ENFORCEMENT.md](ENFORCEMENT.md) | 执行与证据留存说明 |
+
+要点提示：
+
+- 分发、修改、网络提供（含 SaaS/API 托管）均须以同一许可开源完整对应源代码；
+- **生产部署前必须接受并遵守 `DEPLOYMENT-COVENANT.md`**，并完成书面劳动影响评估；
+- 不得将本项目用于造成裁员、降薪、减时、外包替代等不利劳动措施的场景。
+
+此外，本工具仅限**授权安全测试**使用，相关授权边界与免责条款见 [LICENSE 附录 B](LICENSE)。

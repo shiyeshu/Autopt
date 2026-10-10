@@ -100,7 +100,7 @@
                     <el-icon><Sort /></el-icon>
                     最小轮次阈值
                   </div>
-                  <div class="compress-desc">总轮次超过此值后才开始压缩（默认 30 轮）</div>
+                  <div class="compress-desc">累计轮次达到此值后开始压缩，并每此间隔滚动压缩一次（默认 5 轮）</div>
                 </div>
                 <div class="compress-control">
                   <el-input-number v-model="compressMinRounds" :min="1" :max="1000" style="width: 180px" @change="syncCompressEnv" />
@@ -112,7 +112,7 @@
                     <el-icon><PieChart /></el-icon>
                     压缩阈值百分比
                   </div>
-                  <div class="compress-desc">超过总轮次的此比例后开始压缩旧轮（默认 60%）</div>
+                  <div class="compress-desc">每次压缩时保留的最近轮次窗口比例，更早轮次压缩为要点摘要（默认 40%）</div>
                 </div>
                 <div class="compress-control">
                   <el-input-number v-model="compressThresholdPct" :min="10" :max="90" :step="5" style="width: 180px" @change="syncCompressEnv" />
@@ -171,8 +171,8 @@ const compressThresholdPct = ref(60)
 
 function syncCompressEnv() {
   env.value['COMPRESS_ENABLED'] = compressEnabled.value ? 'true' : 'false'
-  env.value['COMPRESS_MIN_ROUNDS'] = String(compressMinRounds.value || 30)
-  env.value['COMPRESS_THRESHOLD_PCT'] = String(compressThresholdPct.value || 60)
+  env.value['COMPRESS_MIN_ROUNDS'] = String(compressMinRounds.value || 5)
+  env.value['COMPRESS_THRESHOLD_PCT'] = String(compressThresholdPct.value || 40)
 }
 
 // 所有需要收集的字段（含每个 Agent 的 MODEL/API_KEY/BASE_URL）
@@ -216,8 +216,8 @@ async function load() {
     env.value = res.data
     // 初始化会话压缩配置（默认: 开启 / 30轮 / 60%）
     compressEnabled.value = String(env.value['COMPRESS_ENABLED'] ?? 'true').toLowerCase() !== 'false'
-    compressMinRounds.value = Number(env.value['COMPRESS_MIN_ROUNDS'] || 30)
-    compressThresholdPct.value = Number(env.value['COMPRESS_THRESHOLD_PCT'] || 60)
+    compressMinRounds.value = Number(env.value['COMPRESS_MIN_ROUNDS'] || 5)
+    compressThresholdPct.value = Number(env.value['COMPRESS_THRESHOLD_PCT'] || 40)
     syncCompressEnv()
   } finally {
     loading.value = false

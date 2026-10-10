@@ -223,7 +223,6 @@ def settings_page():
                     ("STRATEGIST_MODEL", "渗透指挥官模型"),
                     ("DEPUTY_MODEL", "副指挥官模型"),
                     ("OPERATOR_MODEL", "战术执行专家模型"),
-                    ("AUDITOR_MODEL", "执行引擎模型"),
                     ("REPORTER_MODEL", "日志摘要专家模型"),
                     ("HTML_REPORTER_MODEL", "报告分析师模型"),
                 ]:
@@ -280,11 +279,10 @@ def agents_page():
                                 ui.button("删除", on_click=lambda ag=a: _delete(ag)).props("outline size=sm color=red")
                             ui.button("停用" if a["enabled"] else "激活", on_click=lambda ag=a: _toggle(ag)).props("outline size=sm")
 
-    # 可用工具名提示（内置+自定义）
+    # 可用工具名提示（内置+自定义；P0-3: 网络类内置工具已移除，统一走 curl/httpx 执行通道）
     AVAILABLE_TOOLS = [
         "file_read_tool", "file_write_tool", "execution_tool", "list_custom_tool",
-        "http_get_tool", "http_post_tool", "dns_lookup_tool", "port_probe_tool",
-        "whois_lookup_tool",
+        "get_skill_content_tool",
     ]
 
     def _tools_to_str(tools) -> str:

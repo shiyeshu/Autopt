@@ -6,6 +6,7 @@ import time
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -39,6 +40,11 @@ toolspath = config.TOOLS_ROOT_DIR
 # 工具沙箱：限制 list_custom_tool 只能访问 aptools 内部
 tools_sandbox = PathSandbox(toolspath)
 
+# P1-1: list_custom_tool 结果缓存（同目录 60s 内不重复列，省 LLM 往返与 token）
+_LIST_CACHE: dict = {}
+_LIST_CACHE_LOCK = threading.Lock()
+_LIST_CACHE_TTL = 60.0
+
 
 # ========== 执行器工具 ==========
 class ExecutionToolInput(BaseModel):
@@ -49,6 +55,11 @@ class ExecutionToolInput(BaseModel):
 def execution_tool(cmd: str) -> str:
     """执行 shell 命令并返回输出，同时把结果写入 mission.log。"""
     command = cmd.replace("`", "").strip()
+
+    # 防"解释性文本+命令"混合：多行内容在 CreateProcess/Shell 下整串被当作
+    # 可执行文件名解析，必然 0.0x 秒空输出失败——直接给出明确格式错误，避免静默报废一轮
+    if "\n" in command:
+        return "命令格式错误: 命令包含多行内容（疑似混入解释性文本），请只提交单条命令。"
 
     print(f"[SYSTEM TOOL] Received command: {command}")
 
@@ -169,7 +180,7 @@ def execution_tool(cmd: str) -> str:
                 logfile.flush()
 
         # --- P1-6: 返回给 LLM 的输出也限长 ---
-        MAX_RETURN = 20000
+        MAX_RETURN = 8000
         if stdout_text.strip():
             out = f"执行完成 ({duration:.1f}s)\n{stdout_text}"
         elif stderr_text.strip():
@@ -197,7 +208,10 @@ class ListCustomToolInput(BaseModel):
 
 @tool(args_schema=ListCustomToolInput)
 def list_custom_tool(subdir: str = "") -> str:
-    """用于列出指定目录下的内容，返回文件和子目录列表。"""
+    """用于列出指定目录下的内容，返回文件和子目录列表。
+
+    允许访问：工具目录（aptools）+ 当前任务工作目录（task_workspace 下的任务目录）。
+    """
     if subdir is None:
         subdir = ""
     clean_subdir = str(subdir).strip(" /\\\"\\'")
@@ -205,10 +219,40 @@ def list_custom_tool(subdir: str = "") -> str:
 
     base_path = toolspath
 
-    # --- P1-5: 路径穿越修复：用沙箱解析，越界直接拒绝 ---
+    # 允许根：工具目录 + 任务工作目录（任务产物/脚本/下载文件都在这）
+    allowed_roots = [str(Path(base_path).resolve())]
+    try:
+        import agents as _ag
+        from task_logging import get_work_dir
+        wd = get_work_dir() or getattr(_ag, "TASK_WORK_DIR", "") or ""
+        if wd:
+            allowed_roots.append(str(Path(wd).resolve()))
+    except Exception:
+        pass
+
+    # --- 越界防护：必须落在任一允许根内（aptools / 任务工作目录） ---
     try:
         if clean_subdir:
-            target_path = tools_sandbox.resolve(clean_subdir)
+            raw = clean_subdir.strip().strip('"')
+            p = Path(raw)
+            if p.is_absolute():
+                p = p.expanduser()
+                resolved = p.resolve()
+            else:
+                resolved = (Path(base_path) / p).resolve()
+            inside = False
+            for root in allowed_roots:
+                try:
+                    resolved.relative_to(Path(root))
+                    inside = True
+                    break
+                except ValueError:
+                    continue
+            if not inside:
+                raise ValueError(
+                    f"路径越界: 只允许访问 {'、'.join(allowed_roots)} 内的文件，收到 {resolved}"
+                )
+            target_path = resolved
         else:
             target_path = Path(base_path).resolve()
     except ValueError as e:
@@ -218,6 +262,14 @@ def list_custom_tool(subdir: str = "") -> str:
 
     target_path = str(target_path)
     print(f"[SYSTEM TOOL] 📂 尝试访问绝对路径: {target_path}")
+
+    # P1-1: 60s 缓存命中直接返回（仅缓存成功的目录列表）
+    _cache_key = target_path.lower()
+    _now = time.time()
+    with _LIST_CACHE_LOCK:
+        _hit = _LIST_CACHE.get(_cache_key)
+        if _hit and _now - _hit[0] < _LIST_CACHE_TTL:
+            return _hit[1]
 
     if not os.path.exists(target_path):
         msg = f"SYSTEM ERROR: 目录不存在: {target_path}"
@@ -274,6 +326,10 @@ def list_custom_tool(subdir: str = "") -> str:
 
         output = "\n".join(result_lines)
         print(f"[SYSTEM TOOL] ✅ 成功列出文件。")
+        with _LIST_CACHE_LOCK:
+            if len(_LIST_CACHE) > 512:  # 防膨胀：简单清空（全量重建成本低）
+                _LIST_CACHE.clear()
+            _LIST_CACHE[_cache_key] = (time.time(), output)
         return output
 
     except Exception as e:

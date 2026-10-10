@@ -18,9 +18,12 @@ class PenTestState(TypedDict):
     deputy_verdict: str            # Deputy 校验结论：agree / disagree
     deputy_advice: str             # Deputy 谏言内容（相左时）
     debate_count: int              # 谏言已重试次数（内循环计数）
-    operator_command: str          # Operator 生成的命令
-    execution_result: str          # Auditor 执行结果
+    operator_command: str          # Operator 输出的结构化指令（JSON：{"action":"cmd"|"script",...}）
+    script_request: str            # Operator 请求脚本的需求要点（action=script 时）
+    script_engine_result: str      # 脚本引擎节点输出（JSON：{"file_path","run_cmd","usage"} 或 {"error"}）
+    execution_result: str          # 执行器执行结果
     inspector_report: str          # Inspector 轮次验证结论（回传指挥官）
+    progress_summary: str          # Inspector 单行进度摘要（前端"进度与资产图谱"展示）
 
     # 最终报告
     final_report: str              # 生成的报告（MD）

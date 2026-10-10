@@ -20,8 +20,19 @@
           </template>
           <template v-else-if="row.role === 'thought'">
             <span class="term-prefix" :style="{ color: rowColor('thought') }">[THOUGHT]</span>
-            <span class="term-content" :style="contentStyle('thought')">{{ row.text }}</span>
-            <span v-if="row.typing" class="typewriter-caret"></span>
+            <span
+              v-if="row.collapsed"
+              class="thought-toggle"
+              :style="{ color: rowColor('thought') }"
+              @click="row.collapsed = false"
+              :title="'点击展开思考（' + row.text.length + '字）'"
+            >💭 思考已折叠 · {{ row.text.length }} 字 · 点击展开</span>
+            <template v-else>
+              <span class="term-content thought-toggle" :style="contentStyle('thought')" @click="row.collapsed = true">
+                {{ row.text }}
+              </span>
+              <span v-if="row.typing" class="typewriter-caret"></span>
+            </template>
           </template>
           <template v-else>
             <span v-if="row.prefix" class="term-prefix" :style="{ color: rowColor(row.role) }">
@@ -36,6 +47,11 @@
     <!-- 状态栏 -->
     <div class="terminal-statusbar">
       <span>{{ rows.length }} 行</span>
+      <span
+        class="thought-toggle-btn"
+        :title="thoughtCollapsed ? '点击展开全部思考' : '点击折叠全部思考'"
+        @click="toggleThoughtCollapsed"
+      >💭 {{ thoughtCollapsed ? '思考已折叠' : '思考展开中' }}</span>
       <span class="flex-spacer"></span>
       <span v-if="streamError" class="err">{{ streamError }}</span>
       <span v-else-if="degraded" class="warn">● 降级轮询 ({{ (props.pollIntervalMs / 1000).toFixed(1) }}s)</span>
@@ -78,7 +94,15 @@ const streamError = ref('')
 const atBottom = ref(true)
 const currentReply = ref(null)
 const currentThought = ref(null)
+const thoughtCollapsed = ref(true) // 思考默认折叠：单行快速浏览，点击展开恢复查看
 let idSeq = 0
+
+function toggleThoughtCollapsed() {
+  thoughtCollapsed.value = !thoughtCollapsed.value
+  for (const r of rows.value) {
+    if (r.role === 'thought') r.collapsed = thoughtCollapsed.value
+  }
+}
 
 function rowColor(role) {
   return ROLE_COLORS[role] || ROLE_COLORS.plain
@@ -150,6 +174,7 @@ function pushLine(line) {
       role: 'thought',
       text: piece,
       typing: true,
+      collapsed: thoughtCollapsed.value,
     }
     rows.value.push(row)
     currentThought.value = row
@@ -388,6 +413,31 @@ defineExpose({ clear })
 }
 .term-content {
   white-space: pre-wrap;
+}
+
+/* 思考折叠：默认单行摘要，点击展开/收起 */
+.thought-toggle {
+  cursor: pointer;
+  user-select: none;
+  border-radius: 4px;
+  transition: background 0.15s;
+  padding: 0 1px;
+}
+.thought-toggle:hover {
+  background: var(--term-thought-hover, rgba(128, 128, 128, 0.12));
+}
+.thought-toggle-btn {
+  cursor: pointer;
+  user-select: none;
+  font-size: 11px;
+  color: var(--term-faint);
+  padding: 1px 6px;
+  border: 1px solid var(--term-border);
+  border-radius: 8px;
+}
+.thought-toggle-btn:hover {
+  color: var(--term-text);
+  border-color: var(--term-scrollbar-hover);
 }
 
 /* REPLY 行 Markdown 渲染 */

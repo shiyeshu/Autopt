@@ -557,7 +557,7 @@ async def run_mission(
     try:
         if not os.environ.get("OPENAI_API_KEY") and not any(
             os.environ.get(f"{role}_API_KEY")
-            for role in ["STRATEGIST", "DEPUTY", "OPERATOR", "AUDITOR"]
+            for role in ["STRATEGIST", "DEPUTY", "OPERATOR", "INSPECTOR"]
         ):
             raise ValueError("API Keys not found!")
 
@@ -582,6 +582,8 @@ async def run_mission(
                 "strategy": "",
                 "deputy_requirement": "",
                 "operator_command": "",
+                "script_request": "",
+                "script_engine_result": "",
                 "execution_result": "",
                 "final_report": "",
                 "final_html": "",

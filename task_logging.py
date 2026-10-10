@@ -37,8 +37,22 @@ def get_core_path(default: str) -> str:
     return getattr(_local, "core_path", None) or default
 
 
+# 场景完成契约协议：完成标准由"场景提示词"定义；strategist 达成后在策略末尾输出该标记，
+# 引擎据此提前收尾（不依赖任何中文关键词/证据检测）。场景作者只需在场景文案里写明完成标准。
+COMPLETION_MARKER = "TASK_DONE"
+
+_COMPLETION_PROTOCOL = (
+    f"\n【完成契约】本场景的完成标准以场景提示中的约定为准。"
+    f"当你判定完成标准已达成时，在策略末尾单独输出一行：{COMPLETION_MARKER}；"
+    "未达成时不要输出该标记。"
+)
+
+
 def get_scene_hint(default: str = "") -> str:
-    return getattr(_local, "scene_hint", None) or default
+    base = getattr(_local, "scene_hint", None) or default
+    if not base:
+        return ""
+    return base + _COMPLETION_PROTOCOL
 
 
 def get_stop_event():

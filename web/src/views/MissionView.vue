@@ -204,6 +204,11 @@
                 <span v-if="currentTask && currentTask.current_round" class="th-round">
                   {{ currentTask.current_round }}/{{ currentTask.max_rounds || '–' }}
                 </span>
+                <span
+                  v-if="currentTask && currentTask.progress_summary"
+                  class="th-progress"
+                  :title="currentTask.progress_summary"
+                >{{ currentTask.progress_summary }}</span>
                 <el-button
                   text
                   :type="paused ? 'success' : 'warning'"
@@ -236,6 +241,11 @@
                 <div class="progress-info">
                   <span class="pi-label">任务 #{{ currentTaskId || '-' }}</span>
                   <span v-if="currentTask" class="pi-target">{{ currentTask.target }}</span>
+                  <span
+                    v-if="currentTask && currentTask.progress_summary"
+                    class="pi-progress"
+                    :title="currentTask.progress_summary"
+                  >{{ currentTask.progress_summary }}</span>
                 </div>
                 <div v-if="currentTask" class="progress-bar">
                   <el-progress
@@ -1228,6 +1238,18 @@ onActivated(() => {
   color: var(--el-text-color-secondary);
   font-family: 'JetBrains Mono', Consolas, monospace;
 }
+.pi-progress {
+  font-size: 12px;
+  color: var(--el-color-success);
+  background: var(--el-color-success-light-9);
+  border: 1px solid var(--el-color-success-light-5);
+  border-radius: 8px;
+  padding: 1px 8px;
+  max-width: 480px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .progress-bar {
   margin-bottom: 12px;
 }
@@ -1295,6 +1317,18 @@ onActivated(() => {
   border-radius: 10px;
   padding: 1px 8px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.th-progress {
+  font-size: 11px;
+  color: var(--el-color-success);
+  background: var(--el-color-success-light-9);
+  border: 1px solid var(--el-color-success-light-5);
+  border-radius: 10px;
+  padding: 1px 8px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
