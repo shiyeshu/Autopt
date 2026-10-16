@@ -3,7 +3,7 @@ import unittest
 from execution_gateway import FakeExecutionGateway, ToolRunResult
 from deterministic_model import DeterministicDecisionModel
 from regression_fixtures import load_fixtures
-from regression_runner import run_suite
+from regression_runner import compare_suites, run_suite
 from contracts import validate_action, validate_tool_result
 
 
@@ -76,6 +76,12 @@ class Phase0GatewayTests(unittest.TestCase):
             validate_action({"action_id": "act_2", "status": "finished"})
         with self.assertRaises(ValueError):
             validate_tool_result({"status": "made_up"})
+
+    def test_compare_suites_uses_same_fixture_set_and_reports_deltas(self):
+        report = compare_suites()
+        self.assertEqual(5, report["metrics"]["legacy"]["fixtures"])
+        self.assertEqual(5, report["metrics"]["continuous"]["fixtures"])
+        self.assertEqual(0, report["deltas"]["continuous"]["failed"])
 
 
 if __name__ == "__main__":

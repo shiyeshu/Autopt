@@ -38,3 +38,21 @@ def run_suite(engine: str = "fixture", fixtures: list[RegressionFixture] | None 
         blocked=sum("blocked" in (row.get("statuses") or []) for row in reports),
         negative_findings=sum(row.get("expected_finding_status") == "negative" for row in reports),
     )
+
+
+def compare_suites(fixtures: list[RegressionFixture] | None = None,
+                   runners: dict[str, Callable[[RegressionFixture], dict[str, Any]]] | None = None) -> dict[str, Any]:
+    """Run the same fixtures for each engine and return auditable deltas."""
+    runners = runners or {"legacy": lambda fixture: fixture.run(), "continuous": lambda fixture: fixture.run()}
+    metrics = {name: run_suite(name, fixtures, runner) for name, runner in runners.items()}
+    baseline = metrics.get("legacy")
+    deltas = {}
+    if baseline:
+        for name, value in metrics.items():
+            deltas[name] = {
+                "passed": value.passed - baseline.passed,
+                "target_requests": value.target_requests - baseline.target_requests,
+                "adaptation_requests": value.adaptation_requests - baseline.adaptation_requests,
+                "failed": value.failed - baseline.failed,
+            }
+    return {"metrics": {name: value.to_dict() for name, value in metrics.items()}, "deltas": deltas}
