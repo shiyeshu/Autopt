@@ -431,6 +431,10 @@ class MissionWorker:
             "final_html": "",
             "report_md_path": report_md_path,
             "report_html_path": report_html_path,
+            "findings": db.list_findings(task_id),
+            "hypotheses": db.list_hypotheses(task_id),
+            "actions": db.list_actions(task_id, limit=200),
+            "evidence_events": db.list_mission_events(task_id, limit=200),
         }
 
         reporting_graph = getattr(self, "_reporting_graph", None)

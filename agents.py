@@ -1768,6 +1768,14 @@ def html_reporter_node(state: PenTestState) -> PenTestState:
         + (mission_hist if mission_hist else "（无历史记录）")
         + "\n=== 完整任务记录结束 ===\n"
         + req_block
+        + "\n\n=== 结构化证据索引（以事件/动作/发现为准）开始 ===\n"
+        + json.dumps({
+            "findings": state.get("findings", []),
+            "hypotheses": state.get("hypotheses", []),
+            "actions": state.get("actions", []),
+            "evidence_events": state.get("evidence_events", []),
+        }, ensure_ascii=False, default=str)[:50000]
+        + "\n=== 结构化证据索引结束 ===\n"
         + f"\n\n你需要同时生成两份报告：\n"
         f"1. MD 报告 → 写入: {md_path}\n"
         f"2. HTML 报告 → 写入: {html_path}\n"

@@ -123,6 +123,15 @@ class ContinuousRuntimeTests(unittest.TestCase):
         self.assertEqual(1, database.get_mission_runtime(self.task_id)["usage"]["tool_calls"])
         self.assertEqual(1, database.get_mission_runtime(other_task)["usage"]["tool_calls"])
 
+    def test_report_context_has_structured_evidence_sources(self):
+        runtime = ContinuousRuntime(self.task_id, self.gateway)
+        action = runtime.plan_action("health", self.invocation)
+        result = runtime.run_tool(action["action_id"])
+        event = result.metadata["event"]
+        database.upsert_finding(self.task_id, "finding_1", "fixture finding", "uncertain", "medium", [event["event_id"]])
+        self.assertEqual(action["action_id"], database.list_actions(self.task_id)[0]["action_id"])
+        self.assertEqual(event["event_id"], database.list_findings(self.task_id)[0]["evidence_ids"][0])
+
     def test_agent_entry_runs_wrapped_tool_and_commits_decision(self):
         import importlib.util
         if importlib.util.find_spec("langchain_core") is None:
