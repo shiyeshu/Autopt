@@ -76,3 +76,20 @@ class ContinuousRuntime:
             payload={"decision": decision, "evidence_ids": evidence_ids, "action_ids": action_ids},
             summary=str(decision.get("reason") or decision["decision"])[:1000],
         )
+
+
+def runtime_execution_tool(runtime: ContinuousRuntime):
+    """Return a LangChain tool that cannot execute without an action record."""
+    from langchain_core.tools import tool
+
+    @tool
+    def execute(cmd: str) -> str:
+        """Plan and execute one authorized shell command through the runtime."""
+        action = runtime.plan_action(
+            "continuous execution", {"tool": "execution_tool", "cmd": cmd, "request_kind": "target"}
+        )
+        result = runtime.run_tool(action["action_id"])
+        return result.stdout or result.stderr or result.status
+
+    execute.name = "execution_tool"
+    return execute

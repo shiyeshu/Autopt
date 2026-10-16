@@ -4,7 +4,7 @@ from pathlib import Path
 
 import database
 from continuous_runtime import ContinuousRuntime
-from execution_gateway import FakeExecutionGateway, ToolRunResult
+from execution_gateway import FakeExecutionGateway, LiveExecutionGateway, ToolRunResult
 
 
 class ContinuousRuntimeTests(unittest.TestCase):
@@ -40,6 +40,12 @@ class ContinuousRuntimeTests(unittest.TestCase):
             runtime.plan_action("escape", {"tool": "http", "url": "https://outside"})
         with self.assertRaises(ValueError):
             runtime.commit_decision({"decision": "stop"}, evidence_ids=["evt_missing"])
+
+    def test_live_gateway_adapts_existing_executor_without_bypassing_runtime(self):
+        gateway = LiveExecutionGateway(lambda cmd: f"ran:{cmd}")
+        result = gateway.run({"cmd": "fixture --help", "request_kind": "adaptation"})
+        self.assertEqual("success", result.status)
+        self.assertEqual("adaptation", result.request_kind)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,26 @@ class ExecutionGateway:
         raise NotImplementedError
 
 
+class LiveExecutionGateway(ExecutionGateway):
+    """Adapter for the existing sandboxed execution tool.
+
+    The callable remains responsible for the OS sandbox; this adapter only
+    converts its text response into the gateway result contract.
+    """
+    def __init__(self, executor: Callable[[str], Any]):
+        self.executor = executor
+
+    def run(self, invocation: dict[str, Any]) -> ToolRunResult:
+        command = invocation.get("cmd") if isinstance(invocation, dict) else None
+        if not isinstance(command, str) or not command.strip():
+            return ToolRunResult("unsupported", exit_code=None, stderr="cmd is required")
+        try:
+            output = self.executor(command)
+            return ToolRunResult("success", stdout=str(output or ""), request_kind=invocation.get("request_kind", "target"))
+        except Exception as exc:
+            return ToolRunResult("spawn_error", exit_code=None, stderr=str(exc)[:500])
+
+
 class FakeExecutionGateway(ExecutionGateway):
     """Exact-match fixture gateway; unknown invocations fail closed."""
 

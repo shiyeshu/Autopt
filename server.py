@@ -484,6 +484,10 @@ class MissionWorker:
     def _run_continuous(self, target, max_rounds, task_id, project_id, mission_history, round_base):
         """连续主线模式：一个 Agent 在测试单元内自行调用工具和完成局部验证。"""
         from continuous_agent import run_main_unit
+        from continuous_runtime import ContinuousRuntime
+        from execution_gateway import LiveExecutionGateway
+        from tools.custom_tools import execution_tool
+        runtime = ContinuousRuntime(task_id, LiveExecutionGateway(execution_tool.invoke))
         round_state = {}
         user_reqs = ""
         for i in range(1, max_rounds + 1):
@@ -501,6 +505,7 @@ class MissionWorker:
             round_state = run_main_unit(
                 target, user_reqs, mission_history, cur_round,
                 round_base + max_rounds,
+                runtime=runtime,
             )
             self.main_state = "DECIDING"
             self.progress_summary = str(round_state.get("progress_summary") or "")[:80]

@@ -33,7 +33,7 @@ def _parse_result(text: str) -> dict:
 
 def run_main_unit(target: str, user_requirements: str, history: str,
                   current_round: int, total_rounds: int,
-                  max_steps: int = 12) -> dict:
+                  max_steps: int = 12, runtime=None) -> dict:
     """执行一个连续测试单元，返回与 legacy 报告阶段兼容的 state 片段。"""
     # 延迟导入，避免 agents -> continuous_agent 循环导入。
     from agents import (
@@ -66,8 +66,12 @@ def run_main_unit(target: str, user_requirements: str, history: str,
         "请推进一个有明确预期观察和停止条件的安全测试单元。"
         "若本单元内需要多次请求或脚本，请连续完成；不要输出未经工具执行的事实。"
     )
+    execution = execution_tool
+    if runtime is not None:
+        from continuous_runtime import runtime_execution_tool
+        execution = runtime_execution_tool(runtime)
     result = execute_agent_logic(
-        "MAIN", [execution_tool, list_custom_tool, file_read_tool, get_skill_content_tool],
+        "MAIN", [execution, list_custom_tool, file_read_tool, get_skill_content_tool],
         system, prompt, max_steps=max_steps, skill_mode="index",
     )
     parsed = _parse_result(result)
