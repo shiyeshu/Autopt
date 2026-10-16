@@ -202,6 +202,24 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_decision_locks_task_status
                 ON decision_locks(task_id, status);
+            CREATE TABLE IF NOT EXISTS mission_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                action_id TEXT NOT NULL UNIQUE,
+                hypothesis_id TEXT DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'tool',
+                intent TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'planned',
+                expected_json TEXT NOT NULL DEFAULT '{}',
+                fingerprint TEXT NOT NULL DEFAULT '',
+                retry_of TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                completed_at TEXT DEFAULT '',
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_actions_task_status
+                ON mission_actions(task_id, status, id);
             CREATE TABLE IF NOT EXISTS mission_hypotheses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id INTEGER NOT NULL,
@@ -1024,6 +1042,127 @@ def create_decision_lock(task_id: int, action_id: str, reason: dict,
     return {"task_id": int(task_id), "lock_id": lock_id, "action_id": str(action_id),
             "requested_by": requested_by, "reason": reason or {}, "status": "requested",
             "expires_at": expires_at, "created_at": now}
+
+
+def create_action(task_id: int, intent: str, payload: dict | None = None,
+                  kind: str = "tool", expected: dict | None = None,
+                  fingerprint: str = "", hypothesis_id: str = "",
+                  action_id: str | None = None, retry_of: str = "") -> dict:
+    """Create a planned action; execution must transition it explicitly."""
+    import uuid
+    action_id = action_id or f"act_{uuid.uuid4().hex}"
+    now = _now()
+    with _lock, _conn() as conn:
+        conn.execute(
+            """INSERT INTO mission_actions(task_id,action_id,hypothesis_id,kind,intent,
+               payload_json,status,expected_json,fingerprint,retry_of,created_at)
+               VALUES(?,?,?,?,?,?, 'planned',?,?,?,?)""",
+            (int(task_id), str(action_id), str(hypothesis_id or ""), str(kind or "tool"),
+             str(intent or ""), json.dumps(payload or {}, ensure_ascii=False),
+             json.dumps(expected or {}, ensure_ascii=False), str(fingerprint or ""),
+             str(retry_of or ""), now),
+        )
+    return get_action(task_id, action_id) or {"task_id": int(task_id), "action_id": action_id, "status": "planned"}
+
+
+def get_action(task_id: int, action_id: str) -> dict | None:
+    with _lock, _conn() as conn:
+        row = conn.execute("SELECT * FROM mission_actions WHERE task_id=? AND action_id=?",
+                           (int(task_id), str(action_id))).fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    for raw, key in (("payload_json", "payload"), ("expected_json", "expected")):
+        try: item[key] = json.loads(item.pop(raw) or "{}")
+        except Exception: item[key] = {}; item.pop(raw, None)
+    return item
+
+
+def list_actions(task_id: int, statuses: list[str] | None = None, limit: int = 100) -> list[dict]:
+    where, params = "task_id=?", [int(task_id)]
+    if statuses:
+        marks = ",".join("?" for _ in statuses)
+        where += f" AND status IN ({marks})"; params.extend(str(x) for x in statuses)
+    params.append(max(1, min(int(limit or 100), 1000)))
+    with _lock, _conn() as conn:
+        rows = conn.execute(f"SELECT * FROM mission_actions WHERE {where} ORDER BY id DESC LIMIT ?", params).fetchall()
+    return [get_action(task_id, row["action_id"]) for row in rows]
+
+
+def update_action(task_id: int, action_id: str, status: str) -> bool:
+    allowed = {"planned", "running", "completed", "failed", "cancelled", "unknown"}
+    if status not in allowed:
+        raise ValueError(f"invalid action status: {status}")
+    terminal = status in {"completed", "failed", "cancelled", "unknown"}
+    sources = {
+        "running": ("planned",), "completed": ("running",),
+        "failed": ("planned", "running"), "cancelled": ("planned", "running"),
+        "unknown": ("running",), "planned": (),
+    }[status]
+    if not sources:
+        return False
+    with _lock, _conn() as conn:
+        marks = ",".join("?" for _ in sources)
+        lock_check = ""
+        if status == "running":
+            lock_check = " AND NOT EXISTS (SELECT 1 FROM decision_locks l WHERE l.task_id=mission_actions.task_id AND l.action_id=mission_actions.action_id AND l.status='active')"
+        cur = conn.execute(
+            f"UPDATE mission_actions SET status=?, completed_at=? WHERE task_id=? AND action_id=? AND status IN ({marks}){lock_check}",
+            (status, _now() if terminal else "", int(task_id), str(action_id), *sources))
+        return cur.rowcount > 0
+
+
+def mark_running_actions_unknown(task_id: int) -> int:
+    """Recovery barrier: actions left running by a crash are never replayed silently."""
+    with _lock, _conn() as conn:
+        cur = conn.execute(
+            "UPDATE mission_actions SET status='unknown', completed_at=? WHERE task_id=? AND status='running'",
+            (_now(), int(task_id)),
+        )
+        return cur.rowcount
+
+
+def action_blocked_by_lock(task_id: int, action_id: str) -> bool:
+    with _lock, _conn() as conn:
+        row = conn.execute("SELECT 1 FROM decision_locks WHERE task_id=? AND action_id=? AND status='active' LIMIT 1",
+                           (int(task_id), str(action_id))).fetchone()
+    return bool(row)
+
+
+def activate_decision_lock(task_id: int, lock_id: str) -> bool:
+    """Only evidence-backed requests for a planned high-impact action can block."""
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            """SELECT l.reason_json, a.payload_json FROM decision_locks l
+               JOIN mission_actions a ON a.task_id=l.task_id AND a.action_id=l.action_id
+               WHERE l.task_id=? AND l.lock_id=? AND l.status='requested' AND a.status='planned'""",
+            (int(task_id), str(lock_id))).fetchone()
+        if not row:
+            return False
+        reason, payload = json.loads(row["reason_json"]), json.loads(row["payload_json"])
+        evidence = reason.get("evidence_ids")
+        if payload.get("impact") != "high" or not isinstance(evidence, list) or not evidence:
+            return False
+        for event_id in evidence:
+            if not conn.execute("SELECT 1 FROM mission_events WHERE task_id=? AND event_id=?",
+                                (int(task_id), str(event_id))).fetchone():
+                return False
+        conn.execute("UPDATE decision_locks SET status='active', updated_at=? WHERE task_id=? AND lock_id=?",
+                     (_now(), int(task_id), str(lock_id)))
+        return True
+
+
+def resolve_decision_lock(task_id: int, lock_id: str, resolution_event_id: str) -> bool:
+    """Require a task-local resolution event; time passing never implies consent."""
+    with _lock, _conn() as conn:
+        if not conn.execute("SELECT 1 FROM mission_events WHERE task_id=? AND event_id=?",
+                            (int(task_id), str(resolution_event_id))).fetchone():
+            return False
+        cur = conn.execute(
+            """UPDATE decision_locks SET status='resolved', resolution_event_id=?, updated_at=?
+               WHERE task_id=? AND lock_id=? AND status IN ('requested','active')""",
+            (str(resolution_event_id), _now(), int(task_id), str(lock_id)))
+        return cur.rowcount > 0
 
 
 def list_decision_locks(task_id: int, statuses: list[str] | None = None) -> list[dict]:

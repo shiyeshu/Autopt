@@ -116,6 +116,27 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(["evt_2"], finding["evidence_ids"])
         self.assertEqual("uncertain", database.list_findings(self.task_id)[0]["status"])
 
+    def test_actions_have_lifecycle_and_active_lock_blocks_start(self):
+        event = database.append_mission_event(self.task_id, "observation", actor="main", payload={"ok": True})
+        action = database.create_action(
+            self.task_id, "high impact probe", {"impact": "high"}, fingerprint="fp1"
+        )
+        lock = database.create_decision_lock(
+            self.task_id, action["action_id"], {"evidence_ids": [event["event_id"]]}
+        )
+        self.assertTrue(database.activate_decision_lock(self.task_id, lock["lock_id"]))
+        self.assertFalse(database.update_action(self.task_id, action["action_id"], "running"))
+        self.assertTrue(database.resolve_decision_lock(self.task_id, lock["lock_id"], event["event_id"]))
+        self.assertTrue(database.update_action(self.task_id, action["action_id"], "running"))
+        self.assertTrue(database.update_action(self.task_id, action["action_id"], "completed"))
+
+    def test_recovery_marks_running_actions_unknown_without_replay(self):
+        action = database.create_action(self.task_id, "read-only probe", {})
+        self.assertTrue(database.update_action(self.task_id, action["action_id"], "running"))
+        self.assertEqual(1, database.mark_running_actions_unknown(self.task_id))
+        self.assertEqual("unknown", database.get_action(self.task_id, action["action_id"])["status"])
+        self.assertFalse(database.update_action(self.task_id, action["action_id"], "completed"))
+
 
 if __name__ == "__main__":
     unittest.main()

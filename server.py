@@ -346,6 +346,7 @@ class MissionWorker:
 
     def to_dict(self) -> dict:
         try:
+            actions = db.list_actions(self.task_id, statuses=["planned", "running", "unknown"], limit=20)
             pending_reviews = db.list_shadow_reviews(self.task_id, statuses=["queued", "running"], limit=20)
             active_locks = db.list_decision_locks(self.task_id, statuses=["requested", "active"])
             hypotheses = db.list_hypotheses(self.task_id)
@@ -353,7 +354,7 @@ class MissionWorker:
             event_cursor = db.mission_event_cursor(self.task_id)
             shadow_cursor = db.shadow_review_cursor(self.task_id)
         except Exception:
-            pending_reviews, active_locks, hypotheses, findings, event_cursor, shadow_cursor = [], [], [], [], 0, 0
+            actions, pending_reviews, active_locks, hypotheses, findings, event_cursor, shadow_cursor = [], [], [], [], [], 0, 0
         return {
             "running": self.running,
             "status": self.status,
@@ -367,7 +368,8 @@ class MissionWorker:
             "engine": self.engine,
             "shadow_review": self.shadow_review,
             "main_state": self.main_state,
-            "active_action": self.active_action,
+            "active_action": self.active_action or next((a for a in actions if a.get("status") == "running"), None),
+            "actions": actions,
             "budget_usage": dict(self.budget_usage),
             "event_cursor": event_cursor,
             "shadow_cursor": shadow_cursor,
