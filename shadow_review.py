@@ -131,6 +131,31 @@ def covered_item(item: dict, covered_fingerprints: set[str]) -> bool:
     return item["covered"]
 
 
+def apply_shadow_suggestions(task_id: int, review_id: str, items: list[dict]) -> list[dict]:
+    """Apply only narrowly valid block requests; other suggestions remain advisory."""
+    applied: list[dict] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        item["lock_ids"] = []
+        if (item.get("requested_block") is True and item.get("impact") == "high"
+                and isinstance(item.get("evidence_ids"), list)):
+            for action_id in item.get("affected_action_ids") or []:
+                action = db.get_action(task_id, str(action_id))
+                if not action or action.get("status") != "planned":
+                    continue
+                lock = db.create_decision_lock(task_id, str(action_id), {
+                    "review_id": review_id, "evidence_ids": item["evidence_ids"],
+                    "claim": item.get("claim", ""), "impact": item.get("impact"),
+                }, requested_by="shadow")
+                if db.activate_decision_lock(task_id, lock["lock_id"]):
+                    item["lock_ids"].append(lock["lock_id"])
+        item["requested_block"] = bool(item["lock_ids"])
+        applied.append(item)
+    return applied
+
+
 def run_review_async(review: dict, target: str = "", task_contract: dict | None = None,
                      current_hypotheses: list[dict] | None = None,
                      main_decision: dict | None = None, max_chars: int = 24000) -> threading.Thread:
@@ -174,7 +199,7 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                 '{"items":[{"type":"blind_spot|premature_close|duplicate|evidence_conflict|tool_issue",'
                 '"claim":"...","evidence_ids":[],"covered":false,"impact":"low|medium|high",'
                 '"suggested_check":{"kind":"read_evidence|action|none","intent":"..."},'
-                '"requested_block":false}],"overall":"no_action|queue|block_local_decision"}'
+                '"affected_action_ids":[],"requested_block":false}],"overall":"no_action|queue|block_local_decision"}'
             )
             llm = create_llm("SHADOW", temperature=0.0)
             response = llm.invoke([
@@ -186,10 +211,11 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
             if not isinstance(parsed, dict):
                 raise ValueError("shadow output must be object")
             items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
-            covered = set()
+            covered = set((main_decision or {}).get("covered_fingerprints") or [])
             for item in items:
                 if isinstance(item, dict):
                     covered_item(item, covered)
+            items = apply_shadow_suggestions(int(review["task_id"]), review_id, items)
             output = {"review_id": review_id, "snapshot_cursor": review.get("to_cursor"),
                       "items": items, "overall": parsed.get("overall", "no_action")}
             usage = getattr(response, "usage_metadata", None) or {}

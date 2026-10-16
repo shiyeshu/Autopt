@@ -220,6 +220,17 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_actions_task_status
                 ON mission_actions(task_id, status, id);
+            CREATE TABLE IF NOT EXISTS mission_runtime (
+                task_id INTEGER PRIMARY KEY,
+                config_json TEXT NOT NULL DEFAULT '{}',
+                checkpoint_json TEXT NOT NULL DEFAULT '{}',
+                actions INTEGER NOT NULL DEFAULT 0,
+                tool_calls INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                model_calls INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS mission_hypotheses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id INTEGER NOT NULL,
@@ -1138,6 +1149,66 @@ def action_blocked_by_lock(task_id: int, action_id: str) -> bool:
         row = conn.execute("SELECT 1 FROM decision_locks WHERE task_id=? AND action_id=? AND status='active' LIMIT 1",
                            (int(task_id), str(action_id))).fetchone()
     return bool(row)
+
+
+def init_mission_runtime(task_id: int, config: dict | None = None) -> dict:
+    with _lock, _conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO mission_runtime(task_id,config_json,updated_at) VALUES(?,?,?)",
+            (int(task_id), json.dumps(config or {}, ensure_ascii=False), _now()),
+        )
+    return get_mission_runtime(task_id)
+
+
+def get_mission_runtime(task_id: int) -> dict:
+    with _lock, _conn() as conn:
+        row = conn.execute("SELECT * FROM mission_runtime WHERE task_id=?", (int(task_id),)).fetchone()
+    if row is None:
+        return {"task_id": int(task_id), "config": {}, "checkpoint": {},
+                "usage": {"actions": 0, "tool_calls": 0, "tokens": 0, "model_calls": 0}}
+    item = dict(row)
+    item["config"] = json.loads(item.pop("config_json"))
+    item["checkpoint"] = json.loads(item.pop("checkpoint_json"))
+    item["usage"] = {key: item.pop(key) for key in ("actions", "tool_calls", "tokens", "model_calls")}
+    return item
+
+
+def reserve_runtime_budget(task_id: int, key: str, amount: int = 1) -> bool:
+    if key not in {"actions", "tool_calls", "tokens", "model_calls"} or type(amount) is not int or amount < 0:
+        raise ValueError("invalid budget reservation")
+    with _lock, _conn() as conn:
+        row = conn.execute("SELECT * FROM mission_runtime WHERE task_id=?", (int(task_id),)).fetchone()
+        if row is None:
+            raise ValueError("runtime not initialized")
+        limit = json.loads(row["config_json"]).get("budget", {}).get(key)
+        if limit is not None and row[key] + amount > int(limit):
+            return False
+        conn.execute(f"UPDATE mission_runtime SET {key}={key}+?,updated_at=? WHERE task_id=?",
+                     (amount, _now(), int(task_id)))
+        return True
+
+
+def save_runtime_checkpoint(task_id: int, checkpoint: dict):
+    with _lock, _conn() as conn:
+        conn.execute("UPDATE mission_runtime SET checkpoint_json=?,updated_at=? WHERE task_id=?",
+                     (json.dumps(checkpoint, ensure_ascii=False), _now(), int(task_id)))
+
+
+def reconcile_unknown_action(task_id: int, action_id: str, status: str, event_id: str) -> bool:
+    """Reconciliation never executes the action; evidence must belong to this action."""
+    if status not in {"completed", "failed", "cancelled"}:
+        raise ValueError("invalid reconciliation status")
+    with _lock, _conn() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM mission_events WHERE task_id=? AND event_id=? AND parent_action_id=?",
+            (int(task_id), str(event_id), str(action_id)),
+        ).fetchone():
+            return False
+        cur = conn.execute(
+            "UPDATE mission_actions SET status=?,completed_at=? WHERE task_id=? AND action_id=? AND status='unknown'",
+            (status, _now(), int(task_id), str(action_id)),
+        )
+        return cur.rowcount == 1
 
 
 def activate_decision_lock(task_id: int, lock_id: str) -> bool:

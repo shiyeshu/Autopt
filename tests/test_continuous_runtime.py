@@ -83,6 +83,46 @@ class ContinuousRuntimeTests(unittest.TestCase):
             runtime.plan_action("health again", self.invocation)
         self.assertEqual([], self.gateway.calls)
 
+    def test_budget_stops_new_actions_and_counts_tool_calls(self):
+        runtime = ContinuousRuntime(self.task_id, self.gateway, budget={"actions": 1, "tool_calls": 1})
+        action = runtime.plan_action("health", self.invocation)
+        runtime.run_tool(action["action_id"])
+        self.assertEqual(1, runtime.usage["actions"])
+        self.assertEqual(1, runtime.usage["tool_calls"])
+        with self.assertRaises(PermissionError):
+            runtime.plan_action("second", self.invocation)
+        persisted = database.get_mission_runtime(self.task_id)
+        self.assertEqual(1, persisted["usage"]["actions"])
+        self.assertEqual(1, persisted["usage"]["tool_calls"])
+
+    def test_checkpoint_and_unknown_action_reconcile_require_linked_event(self):
+        runtime = ContinuousRuntime(self.task_id, self.gateway)
+        action = runtime.plan_action("health", self.invocation)
+        database.update_action(self.task_id, action["action_id"], "running")
+        database.update_action(self.task_id, action["action_id"], "unknown")
+        event = database.append_mission_event(self.task_id, "test", actor="main",
+                                               parent_action_id=action["action_id"], payload={"status": "success"})
+        self.assertTrue(database.reconcile_unknown_action(self.task_id, action["action_id"], "completed", event["event_id"]))
+        self.assertEqual("completed", database.get_action(self.task_id, action["action_id"])["status"])
+
+    def test_two_tasks_keep_actions_events_and_budgets_isolated(self):
+        project = database.create_project("runtime-2")
+        other_task = database.create_task(project, "other", "fixture://other")
+        first = ContinuousRuntime(self.task_id, self.gateway, budget={"actions": 1, "tool_calls": 1})
+        other_invocation = {"tool": "http", "url": "/other", "request_kind": "target"}
+        other_gateway = FakeExecutionGateway({
+            FakeExecutionGateway.key(other_invocation): ToolRunResult("success", stdout="other")
+        })
+        second = ContinuousRuntime(other_task, other_gateway, budget={"actions": 1, "tool_calls": 1})
+        first_action = first.plan_action("first", self.invocation)
+        second_action = second.plan_action("second", other_invocation)
+        first.run_tool(first_action["action_id"])
+        second.run_tool(second_action["action_id"])
+        self.assertEqual(self.task_id, database.list_mission_events(self.task_id)[0]["task_id"])
+        self.assertEqual(other_task, database.list_mission_events(other_task)[0]["task_id"])
+        self.assertEqual(1, database.get_mission_runtime(self.task_id)["usage"]["tool_calls"])
+        self.assertEqual(1, database.get_mission_runtime(other_task)["usage"]["tool_calls"])
+
     def test_agent_entry_runs_wrapped_tool_and_commits_decision(self):
         import importlib.util
         if importlib.util.find_spec("langchain_core") is None:

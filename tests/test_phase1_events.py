@@ -115,6 +115,17 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual("expired", database.get_shadow_review(review["review_id"])["status"])
         self.assertFalse(shadow_review.mark_review_output(review["review_id"], {"items": []}))
 
+    def test_shadow_only_locks_planned_high_impact_actions_with_evidence(self):
+        event = database.append_mission_event(self.task_id, "test", actor="main", payload={"ok": True})
+        action = database.create_action(self.task_id, "dangerous", {"invocation": {"x": 1}, "impact": "high"})
+        items = shadow_review.apply_shadow_suggestions(self.task_id, "rev_fixture", [{
+            "type": "blind_spot", "claim": "impact", "impact": "high",
+            "evidence_ids": [event["event_id"]], "affected_action_ids": [action["action_id"]],
+            "requested_block": True,
+        }])
+        self.assertEqual(1, len(items[0]["lock_ids"]))
+        self.assertTrue(database.action_blocked_by_lock(self.task_id, action["action_id"]))
+
     def test_hypotheses_and_findings_keep_evidence_references(self):
         hyp = database.upsert_hypothesis(
             self.task_id, "hyp_sql_1", "参数可能存在 SQL 注入", "supported", ["evt_1"], "对照响应差异"
