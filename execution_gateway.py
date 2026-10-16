@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Any, Callable
 
+from contracts import validate_tool_result
+
 
 @dataclass(frozen=True)
 class ToolRunResult:
@@ -60,6 +62,9 @@ class FakeExecutionGateway(ExecutionGateway):
                 status="unsupported", exit_code=None,
                 stderr="fixture invocation not defined", request_kind="adaptation",
             )
+        validate_tool_result({
+            "status": result.status, "exit_code": result.exit_code,
+        })
         return result
 
     @property

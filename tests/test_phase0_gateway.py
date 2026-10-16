@@ -4,6 +4,7 @@ from execution_gateway import FakeExecutionGateway, ToolRunResult
 from deterministic_model import DeterministicDecisionModel
 from regression_fixtures import load_fixtures
 from regression_runner import run_suite
+from contracts import validate_action, validate_tool_result
 
 
 class Phase0GatewayTests(unittest.TestCase):
@@ -67,6 +68,14 @@ class Phase0GatewayTests(unittest.TestCase):
         self.assertEqual(1, metrics.blocked)
         self.assertEqual(1, metrics.negative_findings)
         self.assertEqual("continuous", metrics.to_dict()["engine"])
+
+    def test_contract_validation_rejects_malformed_runtime_records(self):
+        validate_action({"action_id": "act_1", "status": "planned", "payload": {}})
+        validate_tool_result({"status": "success", "exit_code": 0})
+        with self.assertRaises(ValueError):
+            validate_action({"action_id": "act_2", "status": "finished"})
+        with self.assertRaises(ValueError):
+            validate_tool_result({"status": "made_up"})
 
 
 if __name__ == "__main__":
