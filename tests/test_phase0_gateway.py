@@ -3,6 +3,7 @@ import unittest
 from execution_gateway import FakeExecutionGateway, ToolRunResult
 from deterministic_model import DeterministicDecisionModel
 from regression_fixtures import load_fixtures
+from regression_runner import run_suite
 
 
 class Phase0GatewayTests(unittest.TestCase):
@@ -54,6 +55,18 @@ class Phase0GatewayTests(unittest.TestCase):
         adaptation = next(report for report in reports if report["fixture"] == "tool_adaptation")
         self.assertEqual(0, adaptation["target_requests"])
         self.assertEqual(1, adaptation["adaptation_requests"])
+
+    def test_suite_metrics_are_comparable_between_engine_runs(self):
+        metrics = run_suite("continuous")
+        self.assertEqual(5, metrics.fixtures)
+        self.assertEqual(5, metrics.passed)
+        self.assertEqual(0, metrics.failed)
+        self.assertEqual(4, metrics.target_requests)
+        self.assertEqual(1, metrics.adaptation_requests)
+        self.assertEqual(1, metrics.timeouts)
+        self.assertEqual(1, metrics.blocked)
+        self.assertEqual(1, metrics.negative_findings)
+        self.assertEqual("continuous", metrics.to_dict()["engine"])
 
 
 if __name__ == "__main__":
