@@ -26,6 +26,8 @@ class SuiteMetrics:
 def run_suite(engine: str = "fixture", fixtures: list[RegressionFixture] | None = None,
               runner: Callable[[RegressionFixture], dict[str, Any]] | None = None) -> SuiteMetrics:
     rows = fixtures if fixtures is not None else load_fixtures()
+    if engine != "fixture" and runner is None:
+        raise ValueError("an engine runner is required; fixture replay is not an engine comparison")
     execute = runner or (lambda fixture: fixture.run())
     reports = [execute(fixture) for fixture in rows]
     return SuiteMetrics(
@@ -43,7 +45,8 @@ def run_suite(engine: str = "fixture", fixtures: list[RegressionFixture] | None 
 def compare_suites(fixtures: list[RegressionFixture] | None = None,
                    runners: dict[str, Callable[[RegressionFixture], dict[str, Any]]] | None = None) -> dict[str, Any]:
     """Run the same fixtures for each engine and return auditable deltas."""
-    runners = runners or {"legacy": lambda fixture: fixture.run(), "continuous": lambda fixture: fixture.run()}
+    if not runners:
+        raise ValueError("explicit engine runners are required")
     metrics = {name: run_suite(name, fixtures, runner) for name, runner in runners.items()}
     baseline = metrics.get("legacy")
     deltas = {}

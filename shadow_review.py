@@ -134,12 +134,17 @@ def covered_item(item: dict, covered_fingerprints: set[str]) -> bool:
 def apply_shadow_suggestions(task_id: int, review_id: str, items: list[dict]) -> list[dict]:
     """Apply only narrowly valid block requests; other suggestions remain advisory."""
     applied: list[dict] = []
+    review = db.get_shadow_review(review_id)
+    valid_review = bool(review and review["task_id"] == task_id and review["status"] in {"queued", "running", "completed"})
+    if valid_review:
+        policy = (review.get("trigger") or {}).get("policy", {})
+        valid_review = db.mission_event_cursor(task_id) - int(review["to_cursor"]) <= policy.get("max_staleness_events", 10)
     for raw in items:
         if not isinstance(raw, dict):
             continue
         item = dict(raw)
         item["lock_ids"] = []
-        if (item.get("requested_block") is True and item.get("impact") == "high"
+        if (valid_review and not item.get("covered") and item.get("requested_block") is True and item.get("impact") == "high"
                 and isinstance(item.get("evidence_ids"), list)):
             for action_id in item.get("affected_action_ids") or []:
                 action = db.get_action(task_id, str(action_id))
@@ -215,12 +220,13 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
             for item in items:
                 if isinstance(item, dict):
                     covered_item(item, covered)
-            items = apply_shadow_suggestions(int(review["task_id"]), review_id, items)
             output = {"review_id": review_id, "snapshot_cursor": review.get("to_cursor"),
                       "items": items, "overall": parsed.get("overall", "no_action")}
             usage = getattr(response, "usage_metadata", None) or {}
             tokens = usage.get("total_tokens")
             if mark_review_output(review_id, output, shadow_tokens=tokens):
+                output["items"] = apply_shadow_suggestions(int(review["task_id"]), review_id, items)
+                db.merge_shadow_review_output(review_id, output)
                 db.append_mission_event(
                     int(review["task_id"]), "observation", actor="shadow",
                     payload={"review_id": review_id, "status": "completed", "output": output},

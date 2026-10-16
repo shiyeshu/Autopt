@@ -118,7 +118,9 @@ class EventStoreTests(unittest.TestCase):
     def test_shadow_only_locks_planned_high_impact_actions_with_evidence(self):
         event = database.append_mission_event(self.task_id, "test", actor="main", payload={"ok": True})
         action = database.create_action(self.task_id, "dangerous", {"invocation": {"x": 1}, "impact": "high"})
-        items = shadow_review.apply_shadow_suggestions(self.task_id, "rev_fixture", [{
+        review = database.create_shadow_review(self.task_id, 0, event["cursor"], {})
+        database.update_shadow_review(review["review_id"], "completed", {})
+        items = shadow_review.apply_shadow_suggestions(self.task_id, review["review_id"], [{
             "type": "blind_spot", "claim": "impact", "impact": "high",
             "evidence_ids": [event["event_id"]], "affected_action_ids": [action["action_id"]],
             "requested_block": True,

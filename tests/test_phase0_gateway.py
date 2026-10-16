@@ -58,7 +58,7 @@ class Phase0GatewayTests(unittest.TestCase):
         self.assertEqual(1, adaptation["adaptation_requests"])
 
     def test_suite_metrics_are_comparable_between_engine_runs(self):
-        metrics = run_suite("continuous")
+        metrics = run_suite("fixture")
         self.assertEqual(5, metrics.fixtures)
         self.assertEqual(5, metrics.passed)
         self.assertEqual(0, metrics.failed)
@@ -67,7 +67,7 @@ class Phase0GatewayTests(unittest.TestCase):
         self.assertEqual(1, metrics.timeouts)
         self.assertEqual(1, metrics.blocked)
         self.assertEqual(1, metrics.negative_findings)
-        self.assertEqual("continuous", metrics.to_dict()["engine"])
+        self.assertEqual("fixture", metrics.to_dict()["engine"])
 
     def test_contract_validation_rejects_malformed_runtime_records(self):
         validate_action({"action_id": "act_1", "status": "planned", "payload": {}})
@@ -78,7 +78,9 @@ class Phase0GatewayTests(unittest.TestCase):
             validate_tool_result({"status": "made_up"})
 
     def test_compare_suites_uses_same_fixture_set_and_reports_deltas(self):
-        report = compare_suites()
+        with self.assertRaises(ValueError):
+            compare_suites()
+        report = compare_suites(runners={"legacy": lambda f: f.run(), "continuous": lambda f: f.run()})
         self.assertEqual(5, report["metrics"]["legacy"]["fixtures"])
         self.assertEqual(5, report["metrics"]["continuous"]["fixtures"])
         self.assertEqual(0, report["deltas"]["continuous"]["failed"])

@@ -1015,6 +1015,16 @@ def get_shadow_review(review_id: str) -> dict | None:
     return item
 
 
+def merge_shadow_review_output(review_id: str, output: dict) -> bool:
+    """Attach derived lock/coverage metadata without reopening a terminal review."""
+    with _lock, _conn() as conn:
+        cur = conn.execute(
+            "UPDATE shadow_reviews SET output_json=? WHERE review_id=? AND status='completed'",
+            (json.dumps(output or {}, ensure_ascii=False), str(review_id)),
+        )
+        return cur.rowcount == 1
+
+
 def list_shadow_reviews(task_id: int, statuses: list[str] | None = None,
                          limit: int = 100) -> list[dict]:
     params: list = [int(task_id)]
@@ -1222,6 +1232,17 @@ def activate_decision_lock(task_id: int, lock_id: str) -> bool:
         if not row:
             return False
         reason, payload = json.loads(row["reason_json"]), json.loads(row["payload_json"])
+        review_id = reason.get("review_id")
+        if review_id:
+            review = conn.execute("SELECT * FROM shadow_reviews WHERE task_id=? AND review_id=? AND status='completed'",
+                                  (int(task_id), str(review_id))).fetchone()
+            if review is None:
+                return False
+            policy = json.loads(review["trigger_json"]).get("policy", {})
+            recent_tests = conn.execute("SELECT COUNT(*) FROM mission_events WHERE task_id=? AND cursor>? AND kind='test'",
+                                        (int(task_id), review["to_cursor"])).fetchone()[0]
+            if recent_tests > policy.get("max_staleness_events", 10):
+                return False
         evidence = reason.get("evidence_ids")
         if payload.get("impact") != "high" or not isinstance(evidence, list) or not evidence:
             return False

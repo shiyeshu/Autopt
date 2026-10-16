@@ -23,6 +23,7 @@ class ContinuousRuntime:
                        **(budget or {})}
         db.init_mission_runtime(self.task_id, {"budget": self.budget})
         persisted = db.get_mission_runtime(self.task_id)
+        self.budget = persisted.get("config", {}).get("budget", self.budget)
         self.usage = dict(persisted.get("usage") or {"actions": 0, "tool_calls": 0, "tokens": 0})
         self.checkpoint = dict(persisted.get("checkpoint") or {})
 
@@ -69,6 +70,7 @@ class ContinuousRuntime:
         actual = planned
         if not self.scope_check(actual):
             raise PermissionError("invocation is outside task scope")
+        self._reserve_budget("tool_calls")
         if not db.update_action(self.task_id, action_id, "running"):
             raise RuntimeError("action could not be leased")
         from task_logging import get_active_action_id, set_active_action
@@ -76,7 +78,6 @@ class ContinuousRuntime:
         set_active_action(action_id)
         try:
             result = self.gateway.run(actual)
-            self._reserve_budget("tool_calls")
             tokens = int((result.metadata or {}).get("tokens") or 0)
             if tokens:
                 self._reserve_budget("tokens", tokens)

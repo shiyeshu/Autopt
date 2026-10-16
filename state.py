@@ -15,7 +15,7 @@ class RuntimeState(TypedDict, total=False):
     findings: list[dict]
     active_locks: list[dict]
 
-class PenTestState(TypedDict):
+class PenTestState(RuntimeState):
     """渗透测试全局状态"""
     # 输入参数
     target: str                    # 目标 IP/URL
@@ -24,6 +24,8 @@ class PenTestState(TypedDict):
     max_debate: int                # 指挥官/副官谏言回炉重试上限
     current_round: int             # 当前轮次（指挥官/副官掌握进度用）
     total_rounds: int              # 总轮次/安全上限（判断收尾时机用）
+    actions: list[dict]
+    evidence_events: list[dict]
 
     # 中间结果
     strategy: str                  # Strategist 输出的战术
