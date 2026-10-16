@@ -48,6 +48,13 @@ class Phase0GatewayTests(unittest.TestCase):
                 self.assertEqual(fixture.expected_status, result.status, fixture.name)
                 self.assertEqual(1, len(gateway.calls), fixture.name)
 
+    def test_fixture_runner_reports_target_and_adaptation_cost_separately(self):
+        reports = [fixture.run() for fixture in load_fixtures()]
+        self.assertTrue(all(report["passed"] for report in reports))
+        adaptation = next(report for report in reports if report["fixture"] == "tool_adaptation")
+        self.assertEqual(0, adaptation["target_requests"])
+        self.assertEqual(1, adaptation["adaptation_requests"])
+
 
 if __name__ == "__main__":
     unittest.main()

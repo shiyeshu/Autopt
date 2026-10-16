@@ -19,6 +19,20 @@ class RegressionFixture:
     def gateway(self) -> FakeExecutionGateway:
         return FakeExecutionGateway(self.responses)
 
+    def run(self) -> dict[str, Any]:
+        gateway = self.gateway()
+        results = [gateway.run(invocation) for invocation in self.allowed_invocations]
+        return {
+            "fixture": self.name,
+            "target": self.target,
+            "statuses": [result.status for result in results],
+            "target_requests": gateway.target_requests,
+            "adaptation_requests": gateway.adaptation_requests,
+            "expected_status": self.expected_status,
+            "expected_finding_status": self.expected_finding_status,
+            "passed": bool(results) and all(result.status == self.expected_status for result in results),
+        }
+
 
 def _key(invocation: dict[str, Any]) -> str:
     return FakeExecutionGateway.key(invocation)
