@@ -15,13 +15,13 @@
 
 ```text
 python -m unittest discover -s tests -v
-Ran 28 tests ... OK
+Ran 29 tests ... OK
 ```
 
 所有回归测试均为离线 fixture，不访问真实目标或网络。
 
 ## 下一批工作
 
-1. 为 legacy 与 continuous 各运行同一 fixture 套件，记录请求数、适配次数、终止原因和发现状态。
+1. 将真实 legacy 与 continuous 运行结果接入对照报告，目前 runner 已提供同一 fixture 集的指标差异。
 2. 完成 shadow 建议的 covered 判定、假设版本校验和 token 预算统计。
-3. 根据对照结果决定默认引擎，保留 legacy 回退后再清理旧链路。
+3. 根据真实对照结果决定默认引擎，保留 legacy 回退后再清理旧链路。
