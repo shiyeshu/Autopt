@@ -2,6 +2,7 @@ import unittest
 
 from execution_gateway import FakeExecutionGateway, ToolRunResult
 from deterministic_model import DeterministicDecisionModel
+from regression_fixtures import load_fixtures
 
 
 class Phase0GatewayTests(unittest.TestCase):
@@ -34,6 +35,18 @@ class Phase0GatewayTests(unittest.TestCase):
         self.assertEqual("report", model.invoke()["decision"])
         self.assertEqual("report", model.invoke()["decision"])
         self.assertEqual(3, model.calls)
+
+    def test_fixture_catalog_is_offline_and_preserves_outcome_categories(self):
+        fixtures = load_fixtures()
+        self.assertGreaterEqual(len(fixtures), 5)
+        self.assertEqual({"success", "timeout", "blocked"}, {f.expected_status for f in fixtures})
+        self.assertIn("negative", {f.expected_finding_status for f in fixtures})
+        for fixture in fixtures:
+            gateway = fixture.gateway()
+            for invocation in fixture.allowed_invocations:
+                result = gateway.run(invocation)
+                self.assertEqual(fixture.expected_status, result.status, fixture.name)
+                self.assertEqual(1, len(gateway.calls), fixture.name)
 
 
 if __name__ == "__main__":
