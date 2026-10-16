@@ -3,7 +3,7 @@ import unittest
 from execution_gateway import FakeExecutionGateway, ToolRunResult
 from deterministic_model import DeterministicDecisionModel
 from regression_fixtures import load_fixtures
-from regression_runner import compare_suites, run_suite
+from regression_runner import compare_suites, load_runner, run_suite
 from contracts import validate_action, validate_tool_result
 
 
@@ -66,7 +66,7 @@ class Phase0GatewayTests(unittest.TestCase):
         self.assertEqual(1, metrics.adaptation_requests)
         self.assertEqual(1, metrics.timeouts)
         self.assertEqual(1, metrics.blocked)
-        self.assertEqual(1, metrics.negative_findings)
+        self.assertEqual(1, metrics.expected_negative_fixtures)
         self.assertEqual("fixture", metrics.to_dict()["engine"])
 
     def test_contract_validation_rejects_malformed_runtime_records(self):
@@ -84,6 +84,11 @@ class Phase0GatewayTests(unittest.TestCase):
         self.assertEqual(5, report["metrics"]["legacy"]["fixtures"])
         self.assertEqual(5, report["metrics"]["continuous"]["fixtures"])
         self.assertEqual(0, report["deltas"]["continuous"]["failed"])
+
+    def test_comparison_runner_loader_requires_explicit_callable(self):
+        self.assertIs(load_runner("regression_runner:run_suite"), run_suite)
+        with self.assertRaises(ValueError):
+            load_runner("missing-format")
 
 
 if __name__ == "__main__":

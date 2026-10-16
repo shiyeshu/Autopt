@@ -1,5 +1,8 @@
 import tempfile
 import unittest
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 
 import database
@@ -21,8 +24,53 @@ class EventStoreTests(unittest.TestCase):
         task_logging.set_task_context(task_id=self.task_id, work_dir=str(self.work_dir))
 
     def tearDown(self):
+        task_logging.set_task_context()
         database.DB_PATH = self.old_db
         self.tmp.cleanup()
+
+    def _run_shadow(self, content, tokens, budget=10):
+        event = database.append_mission_event(self.task_id, "test", payload={"status": "success"})
+        review = database.create_shadow_review(self.task_id, 0, event["cursor"],
+                                               {"policy": {"max_shadow_tokens": budget}})
+        response = SimpleNamespace(content=content, usage_metadata={"total_tokens": tokens})
+        model = SimpleNamespace(invoke=lambda messages: response)
+        fake_agents = SimpleNamespace(create_llm=lambda *args, **kw: model)
+        with patch.dict(sys.modules, {"agents": fake_agents}):
+            thread = shadow_review.run_review_async(review)
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+        return database.get_shadow_review(review["review_id"])
+
+    def test_shadow_task_budget_includes_all_calls(self):
+        first = self._run_shadow('{"items":[]}', 6)
+        self.assertEqual("completed", first["status"])
+        second = self._run_shadow('{"items":[]}', 5)
+        self.assertEqual("failed", second["status"])
+        self.assertEqual("shadow_budget_exhausted", second["output"]["reason"])
+        self.assertEqual(11, database.shadow_token_usage(self.task_id))
+        self.assertIsNone(shadow_review.schedule_if_needed(
+            self.task_id, shadow_review.ReviewPolicy(max_shadow_tokens=10), force=True))
+
+    def test_shadow_parse_failure_still_accounts_for_tokens(self):
+        review = self._run_shadow('invalid json', 4)
+        self.assertEqual("failed", review["status"])
+        self.assertEqual(4, review["shadow_tokens"])
+
+    def test_late_shadow_usage_does_not_reopen_expired_review(self):
+        event = database.append_mission_event(self.task_id, "test", payload={})
+        review = database.create_shadow_review(self.task_id, 0, event["cursor"], {})
+        def invoke(messages):
+            database.update_shadow_review(review["review_id"], "expired", {"reason": "snapshot_stale"})
+            return SimpleNamespace(content='{"items":[]}', usage_metadata={"total_tokens": 7})
+        fake_agents = SimpleNamespace(create_llm=lambda *args, **kw: SimpleNamespace(invoke=invoke))
+        with patch.dict(sys.modules, {"agents": fake_agents}):
+            thread = shadow_review.run_review_async(review)
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+        saved = database.get_shadow_review(review["review_id"])
+        self.assertEqual("expired", saved["status"])
+        self.assertEqual(7, saved["shadow_tokens"])
+        self.assertEqual(7, database.shadow_token_usage(self.task_id))
 
     def test_events_are_append_only_and_multi_consumer(self):
         first = database.append_mission_event(

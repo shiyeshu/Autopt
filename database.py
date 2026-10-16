@@ -11,9 +11,34 @@ from typing import Any, Optional
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
-DB_PATH = DATA_DIR / "autopt.db"
+DB_PATH = Path(os.environ.get("AUTOPT_DB_PATH") or DATA_DIR / "autopt.db").resolve()
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 _lock = threading.Lock()
+
+# Columns that must exist after all migrations.  This is also used by the
+# deployment smoke check so a partially upgraded SQLite file fails visibly.
+REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
+    "projects": ("id", "name", "description", "created_at", "updated_at"),
+    "tasks": ("id", "project_id", "title", "target", "status", "max_rounds",
+              "current_round", "requirements", "debate_limit", "created_at", "updated_at"),
+    "messages": ("id", "task_id", "role", "agent_name", "content", "round", "created_at"),
+    "assets": ("id", "project_id", "task_id", "asset_type", "value", "detail", "source", "created_at", "updated_at"),
+    "settings": ("key", "value", "updated_at"),
+    "scenes": ("id", "name", "description", "prompt", "is_builtin", "created_at", "updated_at"),
+    "users": ("username", "password_hash", "salt", "created_at"),
+    "api_keys": ("id", "name", "key_hash", "prefix", "scopes", "created_by", "created_at", "last_used_at", "enabled"),
+    "call_logs": ("id", "api_key_id", "action", "task_id", "ip", "path", "status", "created_at"),
+    "mission_events": ("id", "task_id", "event_id", "cursor", "kind", "actor", "parent_action_id", "payload_json", "summary", "artifact_dir", "content_sha256", "created_at"),
+    "tool_capabilities": ("id", "tool_id", "fingerprint", "entrypoint", "profile_json", "status", "source_event_ids", "last_verified_at", "created_at", "updated_at"),
+    "tool_adaptation_leases": ("id", "lease_id", "tool_id", "fingerprint", "task_id", "status", "budget_json", "expires_at", "created_at", "updated_at"),
+    "shadow_reviews": ("id", "task_id", "review_id", "from_cursor", "to_cursor", "trigger_json", "status", "output_json", "shadow_tokens", "created_at", "completed_at"),
+    "decision_locks": ("id", "task_id", "lock_id", "action_id", "requested_by", "reason_json", "status", "resolution_event_id", "expires_at", "created_at", "updated_at"),
+    "mission_actions": ("id", "task_id", "action_id", "hypothesis_id", "kind", "intent", "payload_json", "status", "expected_json", "fingerprint", "retry_of", "created_at", "completed_at"),
+    "mission_runtime": ("task_id", "config_json", "checkpoint_json", "actions", "tool_calls", "tokens", "model_calls", "updated_at"),
+    "mission_hypotheses": ("id", "task_id", "hypothesis_id", "claim", "status", "version", "evidence_json", "reason", "updated_at"),
+    "mission_findings": ("id", "task_id", "finding_id", "title", "status", "severity", "evidence_json", "verification_json", "report_refs", "updated_at"),
+}
 
 
 def _now() -> str:
@@ -35,6 +60,38 @@ def init_db():
             conn.execute("PRAGMA journal_mode=WAL")
         except Exception:
             pass
+        # Upgrade columns that are referenced by the CREATE INDEX statements
+        # below before running the idempotent schema script.  Older releases
+        # created these tables with a smaller shape, and SQLite cannot create
+        # an index on a column that is added only afterwards.
+        legacy_columns = {
+            "tasks": {
+                "project_id": "INTEGER",
+                "target": "TEXT DEFAULT ''",
+                "status": "TEXT DEFAULT 'running'",
+                "max_rounds": "INTEGER DEFAULT 3",
+                "current_round": "INTEGER DEFAULT 0",
+                "requirements": "TEXT DEFAULT ''",
+                "debate_limit": "INTEGER DEFAULT 3",
+            },
+            "assets": {
+                "project_id": "INTEGER",
+                "task_id": "INTEGER",
+                "updated_at": "TEXT DEFAULT ''",
+            },
+        }
+        for table, columns in legacy_columns.items():
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone()
+            if not exists:
+                continue
+            present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for column, definition in columns.items():
+                if column not in present:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                    if table == "assets" and column == "updated_at":
+                        conn.execute("UPDATE assets SET updated_at=created_at")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS projects (
@@ -285,6 +342,40 @@ def init_db():
             conn.execute(
                 "ALTER TABLE tasks ADD COLUMN debate_limit INTEGER DEFAULT 3"
             )
+
+
+def schema_gaps(db_path: str | os.PathLike | None = None) -> dict[str, list[str]]:
+    """Return missing tables/columns without mutating the database.
+
+    The result is intentionally JSON-serializable for deployment checks and
+    health diagnostics.  Call :func:`init_db` first when checking a new file.
+    """
+    path = Path(db_path) if db_path is not None else DB_PATH
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        gaps: dict[str, list[str]] = {}
+        for table, required in REQUIRED_SCHEMA.items():
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchall()
+            if not rows:
+                gaps[table] = list(required)
+                continue
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            missing = [column for column in required if column not in columns]
+            if missing:
+                gaps[table] = missing
+        return gaps
+    finally:
+        conn.close()
+
+
+def verify_schema(db_path: str | os.PathLike | None = None) -> None:
+    """Raise a clear error when a database is not at the current schema."""
+    gaps = schema_gaps(db_path)
+    if gaps:
+        details = "; ".join(f"{table}: {', '.join(columns)}" for table, columns in gaps.items())
+        raise RuntimeError(f"database schema migration incomplete: {details}")
 
 
 # ==================== 项目 ====================
@@ -973,6 +1064,25 @@ def update_tool_adaptation_lease(lease_id: str, status: str) -> bool:
 
 
 # ==================== 异步影子审查 ====================
+def shadow_token_usage(task_id: int) -> int:
+    """Account for all persisted shadow calls, including failed/expired ones."""
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(shadow_tokens),0) FROM shadow_reviews WHERE task_id=?",
+            (int(task_id),),
+        ).fetchone()
+        return int(row[0])
+
+
+def record_shadow_tokens(review_id: str, tokens: int) -> None:
+    """Preserve usage even when a review expired while the model was running."""
+    with _lock, _conn() as conn:
+        conn.execute(
+            "UPDATE shadow_reviews SET shadow_tokens=? WHERE review_id=? AND shadow_tokens IS NULL",
+            (max(0, int(tokens)), str(review_id)),
+        )
+
+
 def create_shadow_review(task_id: int, from_cursor: int, to_cursor: int,
                          trigger: dict, review_id: str | None = None) -> dict:
     import uuid

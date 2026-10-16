@@ -370,7 +370,7 @@ class MissionWorker:
             "main_state": self.main_state,
             "active_action": self.active_action or next((a for a in actions if a.get("status") == "running"), None),
             "actions": actions,
-            "budget_usage": dict(self.budget_usage),
+            "budget_usage": {**self.budget_usage, "shadow_tokens": db.shadow_token_usage(self.task_id) if self.task_id else 0},
             "event_cursor": event_cursor,
             "shadow_cursor": shadow_cursor,
             "pending_reviews": pending_reviews,
@@ -1081,6 +1081,7 @@ def _auto_title_worker(task_id, target, requirement):
 # ============================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    db.verify_schema()
     # 方案D: 注入主事件循环，供工作线程跨线程投递 WS 广播
     logbus.attach_loop(asyncio.get_running_loop())
     # 清理历史误判资产（幂等）：假域名、噪音 URL 等

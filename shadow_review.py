@@ -66,6 +66,8 @@ def trigger_reasons(events: list[dict], last_review_at: float | None = None,
 def schedule_if_needed(task_id: int, policy: ReviewPolicy = ReviewPolicy(),
                        force: bool = False) -> dict | None:
     """为新事件创建一个 queued review；同一任务只允许一个 queued/running 批次。"""
+    if db.shadow_token_usage(task_id) >= policy.max_shadow_tokens:
+        return None
     reviews = db.list_shadow_reviews(task_id, statuses=["queued", "running"], limit=1)
     if reviews:
         return None
@@ -149,8 +151,9 @@ def apply_shadow_suggestions(task_id: int, review_id: str, items: list[dict]) ->
         if hypothesis_id:
             current = next((h for h in db.list_hypotheses(task_id) if h.get("hypothesis_id") == hypothesis_id), None)
             expected_version = item.get("hypothesis_version")
-            item["stale_hypothesis"] = not current or (
-                expected_version is not None and int(current.get("version", 0)) != int(expected_version)
+            item["stale_hypothesis"] = (
+                not current or type(expected_version) is not int
+                or current.get("version", 0) != expected_version
             )
         else:
             item["stale_hypothesis"] = False
@@ -185,11 +188,17 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
     )
 
     def worker():
+        tokens = None
         try:
             if not db.update_shadow_review(review_id, "running"):
                 return
             from langchain_core.messages import HumanMessage, SystemMessage
             from agents import create_llm
+            max_tokens = int((review.get("trigger") or {}).get("policy", {}).get("max_shadow_tokens", 30000))
+            previous_tokens = db.shadow_token_usage(int(review["task_id"]))
+            if previous_tokens >= max_tokens:
+                db.update_shadow_review(review_id, "failed", {"reason": "shadow_budget_exhausted"})
+                return
             compact = []
             for event in events:
                 compact.append({
@@ -223,6 +232,17 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                 SystemMessage(content=system),
                 HumanMessage(content=json.dumps(prompt, ensure_ascii=False)[:max_chars]),
             ])
+            usage = getattr(response, "usage_metadata", None) or {}
+            tokens = usage.get("total_tokens")
+            if tokens is not None:
+                tokens = max(0, int(tokens))
+                db.record_shadow_tokens(review_id, tokens)
+            if tokens is not None and previous_tokens + tokens > max_tokens:
+                db.update_shadow_review(review_id, "failed", {
+                    "reason": "shadow_budget_exhausted", "shadow_tokens": tokens,
+                    "previous_shadow_tokens": previous_tokens, "max_shadow_tokens": max_tokens,
+                }, tokens)
+                return
             raw = getattr(response, "content", response)
             parsed = json.loads(str(raw or "{}"))
             if not isinstance(parsed, dict):
@@ -234,15 +254,6 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                     covered_item(item, covered)
             output = {"review_id": review_id, "snapshot_cursor": review.get("to_cursor"),
                       "items": items, "overall": parsed.get("overall", "no_action")}
-            usage = getattr(response, "usage_metadata", None) or {}
-            tokens = usage.get("total_tokens")
-            max_tokens = (review.get("trigger") or {}).get("policy", {}).get("max_shadow_tokens", 30000)
-            if tokens is not None and int(tokens) > int(max_tokens):
-                db.update_shadow_review(review_id, "failed", {
-                    "reason": "shadow_budget_exhausted", "shadow_tokens": int(tokens),
-                    "max_shadow_tokens": int(max_tokens),
-                }, int(tokens))
-                return
             if mark_review_output(review_id, output, shadow_tokens=tokens):
                 output["items"] = apply_shadow_suggestions(int(review["task_id"]), review_id, items)
                 db.merge_shadow_review_output(review_id, output)
@@ -252,7 +263,7 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                     summary=f"shadow review {review_id} completed",
                 )
         except Exception as exc:
-            db.update_shadow_review(review_id, "failed", {"error": str(exc)[:500]})
+            db.update_shadow_review(review_id, "failed", {"error": str(exc)[:500]}, tokens)
 
     thread = threading.Thread(target=worker, daemon=True, name=f"shadow-{review_id}")
     thread.start()

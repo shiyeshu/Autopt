@@ -20,7 +20,7 @@ export default defineConfig({
       dts: false,
     }),
   ],
-  base: './',
+  base: '/',
   build: {
     outDir: 'dist',
     emptyOutDir: true,
