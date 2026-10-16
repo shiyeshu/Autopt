@@ -21,6 +21,7 @@ class ReviewPolicy:
     min_interval_seconds: float = 60.0
     repeat_threshold: int = 2
     max_staleness_events: int = 10
+    max_shadow_tokens: int = 30000
 
 
 def _action_fingerprint(event: dict) -> str:
@@ -144,7 +145,17 @@ def apply_shadow_suggestions(task_id: int, review_id: str, items: list[dict]) ->
             continue
         item = dict(raw)
         item["lock_ids"] = []
+        hypothesis_id = item.get("hypothesis_id")
+        if hypothesis_id:
+            current = next((h for h in db.list_hypotheses(task_id) if h.get("hypothesis_id") == hypothesis_id), None)
+            expected_version = item.get("hypothesis_version")
+            item["stale_hypothesis"] = not current or (
+                expected_version is not None and int(current.get("version", 0)) != int(expected_version)
+            )
+        else:
+            item["stale_hypothesis"] = False
         if (valid_review and not item.get("covered") and item.get("requested_block") is True and item.get("impact") == "high"
+                and not item["stale_hypothesis"]
                 and isinstance(item.get("evidence_ids"), list)):
             for action_id in item.get("affected_action_ids") or []:
                 action = db.get_action(task_id, str(action_id))
@@ -203,6 +214,7 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                 "只输出 JSON，不要输出命令，不要把推测写成已确认漏洞："
                 '{"items":[{"type":"blind_spot|premature_close|duplicate|evidence_conflict|tool_issue",'
                 '"claim":"...","evidence_ids":[],"covered":false,"impact":"low|medium|high",'
+                '"hypothesis_id":"","hypothesis_version":0,'
                 '"suggested_check":{"kind":"read_evidence|action|none","intent":"..."},'
                 '"affected_action_ids":[],"requested_block":false}],"overall":"no_action|queue|block_local_decision"}'
             )
@@ -224,6 +236,13 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                       "items": items, "overall": parsed.get("overall", "no_action")}
             usage = getattr(response, "usage_metadata", None) or {}
             tokens = usage.get("total_tokens")
+            max_tokens = (review.get("trigger") or {}).get("policy", {}).get("max_shadow_tokens", 30000)
+            if tokens is not None and int(tokens) > int(max_tokens):
+                db.update_shadow_review(review_id, "failed", {
+                    "reason": "shadow_budget_exhausted", "shadow_tokens": int(tokens),
+                    "max_shadow_tokens": int(max_tokens),
+                }, int(tokens))
+                return
             if mark_review_output(review_id, output, shadow_tokens=tokens):
                 output["items"] = apply_shadow_suggestions(int(review["task_id"]), review_id, items)
                 db.merge_shadow_review_output(review_id, output)

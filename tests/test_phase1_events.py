@@ -128,6 +128,20 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(1, len(items[0]["lock_ids"]))
         self.assertTrue(database.action_blocked_by_lock(self.task_id, action["action_id"]))
 
+    def test_shadow_hypothesis_version_mismatch_never_creates_lock(self):
+        event = database.append_mission_event(self.task_id, "test", actor="main", payload={"ok": True})
+        database.upsert_hypothesis(self.task_id, "hyp_1", "claim", "open", [event["event_id"]])
+        action = database.create_action(self.task_id, "dangerous", {"invocation": {"x": 1}, "impact": "high"})
+        review = database.create_shadow_review(self.task_id, 0, event["cursor"], {})
+        database.update_shadow_review(review["review_id"], "completed", {})
+        items = shadow_review.apply_shadow_suggestions(self.task_id, review["review_id"], [{
+            "hypothesis_id": "hyp_1", "hypothesis_version": 99, "impact": "high",
+            "evidence_ids": [event["event_id"]], "affected_action_ids": [action["action_id"]],
+            "requested_block": True,
+        }])
+        self.assertTrue(items[0]["stale_hypothesis"])
+        self.assertFalse(items[0]["lock_ids"])
+
     def test_hypotheses_and_findings_keep_evidence_references(self):
         hyp = database.upsert_hypothesis(
             self.task_id, "hyp_sql_1", "参数可能存在 SQL 注入", "supported", ["evt_1"], "对照响应差异"

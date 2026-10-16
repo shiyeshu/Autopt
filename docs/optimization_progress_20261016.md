@@ -15,7 +15,7 @@
 
 ```text
 python -m unittest discover -s tests -v
-Ran 30 tests ... OK
+Ran 31 tests ... OK
 ```
 
 所有回归测试均为离线 fixture，不访问真实目标或网络。
@@ -25,3 +25,9 @@ Ran 30 tests ... OK
 1. 将真实 legacy 与 continuous runner 接入同一 fixture 集；对照工具拒绝伪造的默认 runner。
 2. 完成 shadow 建议的 covered 判定、假设版本校验和 token 预算统计。
 3. 根据真实对照结果决定默认引擎，保留 legacy 回退后再清理旧链路。
+
+## 本批补充
+
+- Shadow review 输出带有 `hypothesis_id` / `hypothesis_version`；版本不匹配会标记为过期，禁止创建动作锁。
+- Shadow review 统计 `usage_metadata.total_tokens`，超过 `max_shadow_tokens` 时将审查标记为失败并记录预算信息。
+- Server 在发起影子审查时注入任务当前假设，确保版本校验使用最新状态。

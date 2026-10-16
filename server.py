@@ -565,6 +565,7 @@ class MissionWorker:
                         run_review_async(
                             review, target=target,
                             task_contract={"task_id": task_id, "target": target},
+                            current_hypotheses=db.list_hypotheses(task_id),
                             main_decision=round_state.get("main_decision") or {},
                         )
                 except Exception as exc:
