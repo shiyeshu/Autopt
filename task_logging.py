@@ -76,6 +76,7 @@ def record_execution_result(command: str, status: str, exit_code: int | None,
     }
     return append_event(
         tid, "test", actor="main", payload=payload,
+        parent_action_id=get_active_action_id(),
         summary=(stdout or stderr or f"status={status}")[:1000],
         artifact_dir=artifact_dir, content_sha256=digest,
     )
@@ -100,6 +101,16 @@ def set_task_context(task_id=None, ui_path=None, core_path=None, scene_hint="", 
     _local.scene_hint = scene_hint
     _local.stop_event = stop_event
     _local.work_dir = work_dir
+    _local.active_action_id = None
+
+
+def set_active_action(action_id: str | None):
+    """Bind subsequent execution evidence to a planned action in this thread."""
+    _local.active_action_id = str(action_id) if action_id else None
+
+
+def get_active_action_id() -> str:
+    return str(getattr(_local, "active_action_id", "") or "")
 
 
 def get_task_id():

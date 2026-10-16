@@ -39,6 +39,8 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(2, len(database.list_mission_events(self.task_id)))
 
     def test_execution_result_writes_metadata_and_artifacts(self):
+        action = database.create_action(self.task_id, "fixture command", {})
+        task_logging.set_active_action(action["action_id"])
         event = task_logging.record_execution_result(
             "fixture-command", "nonzero", 2, "stdout", "stderr", 0.25
         )
@@ -46,8 +48,10 @@ class EventStoreTests(unittest.TestCase):
         row = database.get_mission_event(self.task_id, event["event_id"])
         self.assertEqual("nonzero", row["payload"]["status"])
         self.assertEqual(2, row["payload"]["exit_code"])
+        self.assertEqual(action["action_id"], row["parent_action_id"])
         self.assertTrue((self.work_dir / "artifacts").is_dir())
         self.assertEqual(1, len(list((self.work_dir / "artifacts").glob("*.stdout.txt"))))
+        task_logging.set_active_action(None)
 
     def test_tool_capability_requires_adaptation_before_ready(self):
         tool = self.work_dir / "fixture_tool.exe"
