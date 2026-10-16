@@ -23,8 +23,7 @@ Ran 31 tests ... OK
 ## 下一批工作
 
 1. 将真实 legacy 与 continuous runner 接入同一 fixture 集；对照工具拒绝伪造的默认 runner。
-2. 完成 shadow 建议的 covered 判定、假设版本校验和 token 预算统计。
-3. 根据真实对照结果决定默认引擎，保留 legacy 回退后再清理旧链路。
+2. 根据真实对照结果决定默认引擎，保留 legacy 回退后再清理旧链路。
 
 ## 本批补充
 
