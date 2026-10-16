@@ -487,7 +487,11 @@ class MissionWorker:
         from continuous_runtime import ContinuousRuntime
         from execution_gateway import LiveExecutionGateway
         from tools.custom_tools import execution_tool
-        runtime = ContinuousRuntime(task_id, LiveExecutionGateway(execution_tool.invoke), stop_event=self.stop_event)
+        runtime = ContinuousRuntime(
+            task_id, LiveExecutionGateway(execution_tool.invoke),
+            stop_event=self.stop_event,
+            budget={"actions": max_rounds * 12, "tool_calls": max_rounds * 12},
+        )
         round_state = {}
         user_reqs = ""
         for i in range(1, max_rounds + 1):
@@ -508,6 +512,7 @@ class MissionWorker:
                 runtime=runtime,
             )
             self.main_state = "DECIDING"
+            self.budget_usage.update(runtime.usage)
             self.progress_summary = str(round_state.get("progress_summary") or "")[:80]
             self._notify()
             try:
