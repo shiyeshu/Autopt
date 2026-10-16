@@ -800,12 +800,17 @@ class MissionWorker:
         except Exception as e:
             self.last_error = str(e)
             self.status = "failed"
+            self.main_state = "FAILED"
             self._write_log(f"[ERROR] ❌ 任务失败: {str(e)}")
 
         finally:
             self.running = False
             if self.status in ("running", "stopping"):
                 self.status = "idle"
+            if self.stop_event.is_set() or self.status == "stopping":
+                self.main_state = "PAUSED"
+            elif self.status == "completed":
+                self.main_state = "COMPLETED"
             self._notify()
             # 模块12(兜底): 归档残留的流式思考/回复
             try:
