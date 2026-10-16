@@ -9,7 +9,7 @@ import hashlib
 import json
 import time
 import threading
-from datetime import datetime, timezone
+from datetime import datetime
 from dataclasses import dataclass
 
 import database as db
@@ -66,7 +66,7 @@ def schedule_if_needed(task_id: int, policy: ReviewPolicy = ReviewPolicy(),
                        force: bool = False) -> dict | None:
     """为新事件创建一个 queued review；同一任务只允许一个 queued/running 批次。"""
     reviews = db.list_shadow_reviews(task_id, statuses=["queued", "running"], limit=1)
-    if reviews and not force:
+    if reviews:
         return None
     if not force and policy.min_interval_seconds > 0:
         recent = db.list_shadow_reviews(task_id, limit=1)
@@ -74,17 +74,16 @@ def schedule_if_needed(task_id: int, policy: ReviewPolicy = ReviewPolicy(),
             stamp = str(recent[0].get("created_at") or "")
             try:
                 then = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                if then.tzinfo is None:
-                    then = then.replace(tzinfo=timezone.utc)
-                if (datetime.now(timezone.utc) - then).total_seconds() < policy.min_interval_seconds:
+                now = datetime.now(then.tzinfo) if then.tzinfo else datetime.now()
+                if (now - then).total_seconds() < policy.min_interval_seconds:
                     return None
             except (TypeError, ValueError):
                 pass
-    current = db.mission_event_cursor(task_id)
     consumed = db.shadow_review_cursor(task_id)
     events = db.list_mission_events(task_id, after_cursor=consumed, limit=1000)
     if not events:
         return None
+    current = events[-1]["cursor"]
     reasons = trigger_reasons(events, policy=policy)
     if not reasons and not force:
         return None
@@ -98,6 +97,14 @@ def schedule_if_needed(task_id: int, policy: ReviewPolicy = ReviewPolicy(),
 
 def mark_review_output(review_id: str, output: dict, shadow_tokens: int | None = None) -> bool:
     """保存结构化审查结果；不在这里授予阻塞权限。"""
+    review = db.get_shadow_review(review_id)
+    if not review or review["status"] not in {"queued", "running"}:
+        return False
+    limit = (review.get("trigger") or {}).get("policy", {}).get("max_staleness_events", 10)
+    current = db.mission_event_cursor(review["task_id"])
+    if current - review["to_cursor"] > limit:
+        db.update_shadow_review(review_id, "expired", {"reason": "snapshot_stale", "current_cursor": current}, shadow_tokens)
+        return False
     return db.update_shadow_review(review_id, "completed", output, shadow_tokens)
 
 
@@ -138,6 +145,8 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
 
     def worker():
         try:
+            if not db.update_shadow_review(review_id, "running"):
+                return
             from langchain_core.messages import HumanMessage, SystemMessage
             from agents import create_llm
             compact = []
@@ -183,12 +192,14 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                     covered_item(item, covered)
             output = {"review_id": review_id, "snapshot_cursor": review.get("to_cursor"),
                       "items": items, "overall": parsed.get("overall", "no_action")}
-            mark_review_output(review_id, output)
-            db.append_mission_event(
-                int(review["task_id"]), "observation", actor="shadow",
-                payload={"review_id": review_id, "status": "completed", "output": output},
-                summary=f"shadow review {review_id} completed",
-            )
+            usage = getattr(response, "usage_metadata", None) or {}
+            tokens = usage.get("total_tokens")
+            if mark_review_output(review_id, output, shadow_tokens=tokens):
+                db.append_mission_event(
+                    int(review["task_id"]), "observation", actor="shadow",
+                    payload={"review_id": review_id, "status": "completed", "output": output},
+                    summary=f"shadow review {review_id} completed",
+                )
         except Exception as exc:
             db.update_shadow_review(review_id, "failed", {"error": str(exc)[:500]})
 

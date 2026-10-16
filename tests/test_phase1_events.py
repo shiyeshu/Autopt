@@ -104,6 +104,17 @@ class EventStoreTests(unittest.TestCase):
             self.task_id, shadow_review.ReviewPolicy(min_test_events=1, min_interval_seconds=60)
         ))
 
+    def test_shadow_completion_cannot_overwrite_stale_or_terminal_review(self):
+        database.append_mission_event(self.task_id, "test", actor="main", payload={"n": 1})
+        review = shadow_review.schedule_if_needed(
+            self.task_id, shadow_review.ReviewPolicy(min_test_events=1, min_interval_seconds=0, max_staleness_events=0)
+        )
+        self.assertIsNotNone(review)
+        database.append_mission_event(self.task_id, "test", actor="main", payload={"n": 2})
+        self.assertFalse(shadow_review.mark_review_output(review["review_id"], {"items": []}))
+        self.assertEqual("expired", database.get_shadow_review(review["review_id"])["status"])
+        self.assertFalse(shadow_review.mark_review_output(review["review_id"], {"items": []}))
+
     def test_hypotheses_and_findings_keep_evidence_references(self):
         hyp = database.upsert_hypothesis(
             self.task_id, "hyp_sql_1", "参数可能存在 SQL 注入", "supported", ["evt_1"], "对照响应差异"

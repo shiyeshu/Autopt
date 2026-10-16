@@ -986,11 +986,22 @@ def update_shadow_review(review_id: str, status: str, output: dict | None = None
     with _lock, _conn() as conn:
         cur = conn.execute(
             """UPDATE shadow_reviews SET status=?, output_json=?, shadow_tokens=?,
-                completed_at=? WHERE review_id=?""",
+                completed_at=? WHERE review_id=? AND status IN ('queued','running')""",
             (str(status), json.dumps(output or {}, ensure_ascii=False), shadow_tokens,
              _now() if terminal else "", str(review_id)),
         )
         return cur.rowcount > 0
+
+
+def get_shadow_review(review_id: str) -> dict | None:
+    with _lock, _conn() as conn:
+        row = conn.execute("SELECT * FROM shadow_reviews WHERE review_id=?", (str(review_id),)).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    item["trigger"] = json.loads(item.pop("trigger_json") or "{}")
+    item["output"] = json.loads(item.pop("output_json") or "{}")
+    return item
 
 
 def list_shadow_reviews(task_id: int, statuses: list[str] | None = None,
