@@ -8,12 +8,14 @@
 - 运行状态：`main_state`、`active_action`、`budget_usage`、事件游标和影子游标已暴露。
 - 契约：ActionRecord、ToolRunResult、ShadowReviewSuggestion 的 TypedDict/校验入口已建立。
 - Continuous runtime：已提供并接入 `plan_action`、`run_tool`、`commit_decision` 协议，执行结果必须经 gateway，决策只能引用已存在证据。
+- 预算与恢复：runtime 预算持久化、checkpoint、停止检查、unknown action reconcile、双任务隔离已覆盖。
+- 报告追溯：结果 API 返回 evidence events、actions、findings、hypotheses；影子仅能为高影响 planned action 创建局部锁。
 
 ## 当前验证
 
 ```text
 python -m unittest discover -s tests -v
-Ran 16 tests ... OK
+Ran 27 tests ... OK
 ```
 
 所有回归测试均为离线 fixture，不访问真实目标或网络。
