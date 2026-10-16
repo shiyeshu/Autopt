@@ -141,6 +141,12 @@ def get_core_path(default: str) -> str:
 # 引擎据此提前收尾（不依赖任何中文关键词/证据检测）。场景作者只需在场景文案里写明完成标准。
 COMPLETION_MARKER = "TASK_DONE"
 
+
+def has_completion_decision(strategy: str) -> bool:
+    """Only an explicit final standalone marker is a completion decision."""
+    lines = str(strategy or "").strip().splitlines()
+    return bool(lines and lines[-1].strip() == COMPLETION_MARKER)
+
 _COMPLETION_PROTOCOL = (
     f"\n【完成契约】本场景的完成标准以场景提示中的约定为准。"
     f"当你判定完成标准已达成时，在策略末尾单独输出一行：{COMPLETION_MARKER}；"

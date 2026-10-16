@@ -11,8 +11,22 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from urllib.parse import urljoin
 from pathlib import Path
+
+
+def cleanup_temporary_directory(directory):
+    # Windows may release file/SQLite handles shortly after the process exits.
+    # Retry only cleanup of this known temporary directory, with a fixed limit.
+    for attempt in range(20):
+        try:
+            directory.cleanup()
+            return
+        except (PermissionError, NotADirectoryError):
+            if attempt == 19:
+                raise
+            time.sleep(0.1)
 
 
 def main() -> int:
@@ -20,7 +34,10 @@ def main() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    with tempfile.TemporaryDirectory(prefix="autopt-smoke-") as tmp:
+    with ExitStack() as cleanup:
+        directory = tempfile.TemporaryDirectory(prefix="autopt-smoke-")
+        cleanup.callback(cleanup_temporary_directory, directory)
+        tmp = directory.name
         env = {**os.environ, "AUTOPT_DB_PATH": str(Path(tmp) / "smoke.db"),
                "OPENAI_API_KEY": "offline-smoke-no-model-calls"}
         log_path = Path(tmp) / "server.log"

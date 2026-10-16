@@ -249,7 +249,7 @@ def _merge_trace_lines(lines: list) -> list:
 # strategist 达成后在策略末尾输出 COMPLETION_MARKER，引擎据此提前收尾。
 # 不依赖任何中文关键词/证据正则检测。
 # ---------------------------------------------------------------------------
-from task_logging import COMPLETION_MARKER
+from task_logging import COMPLETION_MARKER, has_completion_decision
 
 
 def _build_round_history(cur_round: int, round_state: dict) -> str:
@@ -709,14 +709,7 @@ class MissionWorker:
 
                 # 完成契约：场景提示词定义完成标准；strategist 达成后在策略末尾输出 COMPLETION_MARKER，
                 # 引擎据此提前收尾（不依赖任何中文关键词/证据检测）。
-                if COMPLETION_MARKER in strategy_text:
-                    self._write_log("🎯 场景完成标准达成（收到完成标志），进入收尾")
-                    mission_history += (
-                        f"\n[Round {cur_round} 指挥官完成决策]\n{strategy_text}"
-                    )
-                    # 完整记录本轮产出后跳出（报告由循环外统一生成一次，避免重复）
-                    mission_history += _build_round_history(cur_round, round_state)
-                    break
+                completion_requested = has_completion_decision(strategy_text)
 
                 # 跨轮累积: 本轮完整四件套全文追加进 mission_history（不摘要不截断）
                 mission_history += _build_round_history(cur_round, round_state)
@@ -803,6 +796,9 @@ class MissionWorker:
                     pass
 
                 self._write_log(f"[RESULT] ✅ Round {cur_round} 完成")
+                if completion_requested:
+                    self._write_log("🎯 场景完成标准达成（收到独立完成标志），进入收尾")
+                    break
 
             # 循环正常结束（达安全上限或用户停止）→ 生成报告
             if not self.stop_event.is_set() and i >= max_rounds:

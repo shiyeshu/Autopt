@@ -209,12 +209,18 @@ def execution_tool(cmd: str) -> str:
 
         # --- P1-6: 返回给 LLM 的输出也限长 ---
         MAX_RETURN = 8000
+        label = "执行完成" if proc.returncode == 0 else "执行失败"
+        out = f"{label} ({duration:.1f}s, exit_code={proc.returncode})"
         if stdout_text.strip():
-            out = f"执行完成 ({duration:.1f}s)\n{stdout_text}"
-        elif stderr_text.strip():
-            out = f"执行完成 ({duration:.1f}s)\n{stderr_text}"
-        else:
-            out = f"执行完成 ({duration:.1f}s) - 无标准输出"
+            out += f"\nSTDOUT:\n{stdout_text[:5500]}"
+            if len(stdout_text) > 5500:
+                out += "\n...[标准输出已截断]"
+        if stderr_text.strip():
+            out += f"\nSTDERR:\n{stderr_text[:2000]}"
+            if len(stderr_text) > 2000:
+                out += "\n...[标准错误已截断]"
+        if not stdout_text.strip() and not stderr_text.strip():
+            out += " - 无输出"
         if len(out) > MAX_RETURN:
             out = out[:MAX_RETURN] + "\n...[输出过长已截断]"
         return out

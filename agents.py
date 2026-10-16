@@ -998,6 +998,23 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, s
             # P2: 简单指数退避后重试
             time.sleep(min(2 ** (step + 1), 8))
 
+    # A tool observation is not the agent's final answer. Reserve one final,
+    # tool-free model call so a bounded tool loop can still hand off its result.
+    if isinstance(messages[-1], ToolMessage):
+        if mission_control.stopped:
+            return "SYSTEM: 任务已被用户停止。"
+        try:
+            response, _ = _invoke_llm(llm, messages + [HumanMessage(content=(
+                "本轮工具调用预算已耗尽。不要再调用工具；根据已获得的工具结果，"
+                "立即按原系统提示的最终输出契约回答。若要求 JSON，只输出该 JSON；"
+                "未完成或无法验证的事项必须说明，不得把工具输出直接当作最终结论。"
+            ))], role_display)
+            if getattr(response, "tool_calls", None):
+                return "SYSTEM ERROR: 工具预算耗尽后未返回最终结论"
+            return str(getattr(response, "content", response) or "")
+        except Exception as exc:
+            return f"SYSTEM ERROR: 最终结论生成失败: {exc}"
+
     last_message = messages[-1]
     if hasattr(last_message, "content"):
         content = last_message.content
@@ -1471,7 +1488,7 @@ def _build_run_cmd(file_path: str) -> str:
         return f'powershell -ExecutionPolicy Bypass -File "{file_path}"'
     if ext == ".sh":
         return f'bash "{file_path}"'
-    return f'python "{file_path}"'
+    return f'"{sys.executable}" "{file_path}"'
 
 
 def _validate_script_file(file_path: str, work_dir: str) -> tuple:
@@ -1562,7 +1579,9 @@ def script_engine_node(state: PenTestState) -> PenTestState:
     )
     user_prompt = f"【脚本需求】\n{request}"
 
-    start_ts = time.time()
+    from task_logging import peek_tool_results
+    task_id = get_task_id()
+    previous_tool_count = len(peek_tool_results(task_id)) if task_id else 0
     result = execute_agent_logic(
         "SCRIPT_ENGINE", SCRIPT_ENGINE_TOOLS,
         sys_prompt, user_prompt,
@@ -1570,11 +1589,25 @@ def script_engine_node(state: PenTestState) -> PenTestState:
     )
 
     parsed = _parse_json_object(result)
+    if parsed.get("error"):
+        return {**state, "script_engine_result": json.dumps({"error": str(parsed["error"])}, ensure_ascii=False)}
     file_path = str(parsed.get("file_path") or "").strip()
     run_cmd = str(parsed.get("run_cmd") or "").strip()
     usage = str(parsed.get("usage") or "").strip()
     if not file_path:
-        file_path = _recent_engine_file(work_dir, since_ts=start_ts)
+        # Recover only files successfully written by this invocation. Naming
+        # conventions and timestamps cannot establish script provenance.
+        candidates = []
+        for name, args, output in (peek_tool_results(task_id)[previous_tool_count:] if task_id else []):
+            if name != "file_write_tool" or not str(output).startswith("✅"):
+                continue
+            candidate = str(args.get("filename") or "")
+            valid, _ = _validate_script_file(candidate, work_dir)
+            if valid:
+                candidates.append(str(Path(candidate).resolve()))
+        candidates = list(dict.fromkeys(candidates))
+        if len(candidates) == 1:
+            file_path = candidates[0]
     ok, reason = _validate_script_file(file_path, work_dir)
     if not ok:
         write_ui_log(f"[SCRIPT] ❌ 脚本校验失败: {reason}")

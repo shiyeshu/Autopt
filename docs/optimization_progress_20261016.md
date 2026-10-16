@@ -15,10 +15,10 @@
 
 ```text
 python -m unittest discover -s tests -v
-Ran 40 tests ... OK
+Ran 45 tests ... OK
 ```
 
-单元/集成回归使用离线 fixture。另用真实 Uvicorn 子进程和临时数据库通过本机 HTTP 验证应用启动、鉴权、任务状态及 SPA 资源；不访问外部目标。
+单元/集成回归包含离线 fixture 与真实子进程对本机 HTTP 服务的请求。另用真实 Uvicorn 子进程和临时数据库验证应用启动、鉴权、任务状态及 SPA 资源。task_65 修复记录见验收文档。
 
 ## 下一批工作
 
