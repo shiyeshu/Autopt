@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import threading
 from pathlib import Path
 
 import database
@@ -42,10 +43,86 @@ class ContinuousRuntimeTests(unittest.TestCase):
             runtime.commit_decision({"decision": "stop"}, evidence_ids=["evt_missing"])
 
     def test_live_gateway_adapts_existing_executor_without_bypassing_runtime(self):
-        gateway = LiveExecutionGateway(lambda cmd: f"ran:{cmd}")
-        result = gateway.run({"cmd": "fixture --help", "request_kind": "adaptation"})
-        self.assertEqual("success", result.status)
+        import task_logging
+        task_logging.set_task_context(task_id=self.task_id)
+        def executor(cmd):
+            task_logging.record_execution_result(cmd, "nonzero", 2, "out", "invalid option")
+            return "执行完成"
+        runtime = ContinuousRuntime(self.task_id, LiveExecutionGateway(executor))
+        action = runtime.plan_action("help", {"cmd": "fixture --help", "request_kind": "adaptation"})
+        result = runtime.run_tool(action["action_id"])
+        self.assertEqual("nonzero", result.status)
+        self.assertEqual(2, result.exit_code)
         self.assertEqual("adaptation", result.request_kind)
+        events = database.list_mission_events(self.task_id)
+        self.assertEqual(1, len(events))
+        self.assertEqual(action["action_id"], events[0]["parent_action_id"])
+        self.assertEqual("failed", database.get_action(self.task_id, action["action_id"])["status"])
+        task_logging.set_task_context()
+
+    def test_planned_invocation_cannot_be_replaced(self):
+        runtime = ContinuousRuntime(self.task_id, self.gateway)
+        action = runtime.plan_action("health", self.invocation)
+        with self.assertRaises(ValueError):
+            runtime.run_tool(action["action_id"], {"tool": "http", "url": "/other"})
+        self.assertEqual([], self.gateway.calls)
+        self.assertEqual("planned", database.get_action(self.task_id, action["action_id"])["status"])
+
+    def test_live_gateway_fails_closed_without_executor_contract(self):
+        gateway = LiveExecutionGateway(lambda cmd: "执行完成")
+        self.assertEqual("spawn_error", gateway.run({"cmd": "fixture"}).status)
+
+    def test_stop_after_plan_prevents_gateway_call(self):
+        stop = threading.Event()
+        runtime = ContinuousRuntime(self.task_id, self.gateway, stop_event=stop)
+        action = runtime.plan_action("health", self.invocation)
+        stop.set()
+        with self.assertRaises(PermissionError):
+            runtime.run_tool(action["action_id"])
+        with self.assertRaises(PermissionError):
+            runtime.plan_action("health again", self.invocation)
+        self.assertEqual([], self.gateway.calls)
+
+    def test_agent_entry_runs_wrapped_tool_and_commits_decision(self):
+        import importlib.util
+        if importlib.util.find_spec("langchain_core") is None:
+            self.skipTest("LangChain integration requires project venv")
+        import json
+        import sys
+        import types
+        from unittest.mock import patch
+        from continuous_agent import run_main_unit
+        agents = types.ModuleType("agents")
+        for name in ("get_batch_hint", "get_scene_hint", "get_work_dir_hint", "get_role_display_name"):
+            setattr(agents, name, lambda *args: "fixture")
+        agents.write_ui_log = lambda *args: None
+        custom = types.ModuleType("tools.custom_tools")
+        custom.execution_tool = None
+        custom.list_custom_tool = None
+        system = types.ModuleType("tools.system_tools")
+        system.file_read_tool = None
+        system.get_skill_content_tool = None
+        def executor(cmd):
+            import task_logging
+            task_logging.record_execution_result(cmd, "success", 0, "fixture response")
+            return "fixture response"
+        def model_loop(role, tools, *args, **kwargs):
+            output = json.loads(tools[0].invoke({"cmd": "fixture --probe"}))
+            self.assertEqual("success", output["status"])
+            return json.dumps({"decision": "report", "findings": [
+                {"id": "finding_fixture", "evidence_ids": [output["event_id"]]}
+            ]})
+        agents.execute_agent_logic = model_loop
+        import task_logging
+        task_logging.set_task_context(task_id=self.task_id)
+        self.addCleanup(task_logging.set_task_context)
+        runtime = ContinuousRuntime(self.task_id, LiveExecutionGateway(executor))
+        with patch.dict(sys.modules, {"agents": agents, "tools.custom_tools": custom, "tools.system_tools": system}):
+            result = run_main_unit("fixture://target", "", "", 1, 1, runtime=runtime)
+        self.assertEqual("report", result["main_decision"]["decision"])
+        events = database.list_mission_events(self.task_id)
+        self.assertEqual(["test", "decision"], [event["kind"] for event in events])
+        self.assertEqual([events[0]["event_id"]], events[1]["payload"]["evidence_ids"])
 
 
 if __name__ == "__main__":

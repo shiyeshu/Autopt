@@ -39,8 +39,8 @@ class ExecutionGateway:
 class LiveExecutionGateway(ExecutionGateway):
     """Adapter for the existing sandboxed execution tool.
 
-    The callable remains responsible for the OS sandbox; this adapter only
-    converts its text response into the gateway result contract.
+    The callable remains responsible for the OS sandbox and publishes its
+    actual result through task_logging. Text is never interpreted as success.
     """
     def __init__(self, executor: Callable[[str], Any]):
         self.executor = executor
@@ -49,9 +49,22 @@ class LiveExecutionGateway(ExecutionGateway):
         command = invocation.get("cmd") if isinstance(invocation, dict) else None
         if not isinstance(command, str) or not command.strip():
             return ToolRunResult("unsupported", exit_code=None, stderr="cmd is required")
+        from task_logging import take_execution_result
+        take_execution_result()
         try:
             output = self.executor(command)
-            return ToolRunResult("success", stdout=str(output or ""), request_kind=invocation.get("request_kind", "target"))
+            recorded = take_execution_result()
+            if recorded is None:
+                return ToolRunResult("spawn_error", exit_code=None,
+                                     stderr="executor did not publish a structured result")
+            return ToolRunResult(
+                recorded["status"], exit_code=recorded["exit_code"],
+                stdout=recorded["stdout"], stderr=recorded["stderr"],
+                duration=recorded["duration"], timed_out=recorded["timed_out"],
+                cancelled=recorded["cancelled"],
+                request_kind=invocation.get("request_kind", "target"),
+                metadata={"event": recorded["event"], "display": str(output or "")},
+            )
         except Exception as exc:
             return ToolRunResult("spawn_error", exit_code=None, stderr=str(exc)[:500])
 

@@ -487,7 +487,7 @@ class MissionWorker:
         from continuous_runtime import ContinuousRuntime
         from execution_gateway import LiveExecutionGateway
         from tools.custom_tools import execution_tool
-        runtime = ContinuousRuntime(task_id, LiveExecutionGateway(execution_tool.invoke))
+        runtime = ContinuousRuntime(task_id, LiveExecutionGateway(execution_tool.invoke), stop_event=self.stop_event)
         round_state = {}
         user_reqs = ""
         for i in range(1, max_rounds + 1):

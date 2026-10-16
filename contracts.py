@@ -43,6 +43,22 @@ ACTION_STATUSES = {"planned", "running", "completed", "failed", "cancelled", "un
 RESULT_STATUSES = {"success", "nonzero", "timeout", "blocked", "cancelled", "spawn_error", "unsupported"}
 
 
+def validate_main_decision(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or value.get("decision") not in {"continue", "redirect", "stop", "report"}:
+        raise ValueError("decision must be continue, redirect, stop or report")
+    for key in ("hypothesis_updates", "findings"):
+        records = value.get(key, [])
+        if not isinstance(records, list):
+            raise ValueError(f"{key} must be an array")
+        for record in records:
+            if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
+                raise ValueError(f"{key} entries require a string id")
+            refs = record.get("evidence_ids", [])
+            if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
+                raise ValueError("evidence_ids must be an array of strings")
+    return value
+
+
 def validate_action(value: dict[str, Any]) -> ActionRecord:
     if not isinstance(value, dict) or not str(value.get("action_id") or "").strip():
         raise ValueError("action_id is required")

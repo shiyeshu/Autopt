@@ -74,12 +74,23 @@ def record_execution_result(command: str, status: str, exit_code: int | None,
         "stderr_artifact": err_path, "stdout_size": len(stdout),
         "stderr_size": len(stderr), "content_sha256": digest,
     }
-    return append_event(
+    event = append_event(
         tid, "test", actor="main", payload=payload,
         parent_action_id=get_active_action_id(),
         summary=(stdout or stderr or f"status={status}")[:1000],
         artifact_dir=artifact_dir, content_sha256=digest,
     )
+    _local.execution_result = {
+        **payload, "stdout": stdout, "stderr": stderr, "event": event,
+    }
+    return event
+
+
+def take_execution_result():
+    """Consume the last execution contract from this thread only."""
+    result = getattr(_local, "execution_result", None)
+    _local.execution_result = None
+    return result
 
 
 def read_events(task_id: int, after_cursor: int = 0, limit: int = 100,
@@ -102,6 +113,7 @@ def set_task_context(task_id=None, ui_path=None, core_path=None, scene_hint="", 
     _local.stop_event = stop_event
     _local.work_dir = work_dir
     _local.active_action_id = None
+    _local.execution_result = None
 
 
 def set_active_action(action_id: str | None):

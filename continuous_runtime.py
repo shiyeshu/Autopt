@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import Any, Callable
 
 import database as db
@@ -12,14 +13,21 @@ from execution_gateway import ExecutionGateway, ToolRunResult
 
 class ContinuousRuntime:
     def __init__(self, task_id: int, gateway: ExecutionGateway,
-                 scope_check: Callable[[dict[str, Any]], bool] | None = None):
+                 scope_check: Callable[[dict[str, Any]], bool] | None = None,
+                 stop_event=None):
         self.task_id = int(task_id)
         self.gateway = gateway
         self.scope_check = scope_check or (lambda invocation: bool(invocation.get("target", True)))
+        self.stop_event = stop_event
+
+    def _check_stopped(self):
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise PermissionError("task has been stopped")
 
     def plan_action(self, intent: str, invocation: dict[str, Any], *, kind: str = "tool",
                     expected: dict[str, Any] | None = None, impact: str = "low",
                     hypothesis_id: str = "") -> dict:
+        self._check_stopped()
         if not isinstance(invocation, dict) or not invocation:
             raise ValueError("structured invocation is required")
         if not self.scope_check(invocation):
@@ -30,34 +38,45 @@ class ContinuousRuntime:
         return validate_action(action)
 
     def run_tool(self, action_id: str, invocation: dict[str, Any] | None = None) -> ToolRunResult:
+        self._check_stopped()
         action = db.get_action(self.task_id, action_id)
         if not action or action.get("status") != "planned":
             raise ValueError("action must exist and be planned")
         if db.action_blocked_by_lock(self.task_id, action_id):
             raise PermissionError("action is blocked by an active decision lock")
-        actual = invocation or (action.get("payload") or {}).get("invocation") or {}
+        planned = (action.get("payload") or {}).get("invocation") or {}
+        if invocation is not None and invocation != planned:
+            raise ValueError("invocation does not match the planned action")
+        actual = planned
         if not self.scope_check(actual):
             raise PermissionError("invocation is outside task scope")
         if not db.update_action(self.task_id, action_id, "running"):
             raise RuntimeError("action could not be leased")
+        from task_logging import get_active_action_id, set_active_action
+        previous = get_active_action_id()
+        set_active_action(action_id)
         try:
             result = self.gateway.run(actual)
             validate_tool_result({"status": result.status, "exit_code": result.exit_code})
-            terminal = "completed" if result.status in {"success", "nonzero", "timeout", "blocked", "cancelled", "unsupported"} else "failed"
-            db.update_action(self.task_id, action_id, terminal)
-            db.append_mission_event(
-                self.task_id, "test", actor="main", parent_action_id=action_id,
-                payload={"tool_id": actual.get("tool") or actual.get("tool_id"),
+            terminal = "completed" if result.status == "success" else ("cancelled" if result.cancelled or result.status == "cancelled" else "failed")
+            event = result.metadata.get("event")
+            if not event:
+                event = db.append_mission_event(
+                    self.task_id, "test", actor="main", parent_action_id=action_id,
+                    payload={"tool_id": actual.get("tool") or actual.get("tool_id"),
                          "invocation": actual, "status": result.status,
                          "exit_code": result.exit_code, "timed_out": result.timed_out,
                          "cancelled": result.cancelled, "content_sha256": result.content_sha256},
-                summary=(result.stdout or result.stderr or result.status)[:1000],
-                content_sha256=result.content_sha256,
-            )
-            return result
+                    summary=(result.stdout or result.stderr or result.status)[:1000],
+                    content_sha256=result.content_sha256,
+                )
+            db.update_action(self.task_id, action_id, terminal)
+            return replace(result, metadata={**result.metadata, "event": event})
         except Exception:
-            db.update_action(self.task_id, action_id, "failed")
+            db.update_action(self.task_id, action_id, "unknown")
             raise
+        finally:
+            set_active_action(previous)
 
     def commit_decision(self, decision: dict[str, Any], *, evidence_ids: list[str] | None = None,
                         action_ids: list[str] | None = None) -> dict:
@@ -89,7 +108,10 @@ def runtime_execution_tool(runtime: ContinuousRuntime):
             "continuous execution", {"tool": "execution_tool", "cmd": cmd, "request_kind": "target"}
         )
         result = runtime.run_tool(action["action_id"])
-        return result.stdout or result.stderr or result.status
+        return json.dumps({"action_id": action["action_id"], "status": result.status,
+                           "event_id": (result.metadata.get("event") or {}).get("event_id"),
+                           "exit_code": result.exit_code, "stdout": result.stdout[:6000],
+                           "stderr": result.stderr[:2000]}, ensure_ascii=False)
 
     execute.name = "execution_tool"
     return execute

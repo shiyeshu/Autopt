@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from contracts import validate_main_decision
 
 
 def _parse_result(text: str) -> dict:
     raw = str(text or "").strip()
     try:
         obj = json.loads(raw)
-        return obj if isinstance(obj, dict) else {"decision": "continue", "reason": raw}
+        return validate_main_decision(obj)
     except Exception:
         # 兼容模型偶尔包裹 JSON 代码块；不再从解释文本中猜命令。
         if "```" in raw:
@@ -25,7 +26,7 @@ def _parse_result(text: str) -> dict:
                 try:
                     obj = json.loads(candidate)
                     if isinstance(obj, dict):
-                        return obj
+                        return validate_main_decision(obj)
                 except Exception:
                     continue
         return {"decision": "continue", "reason": raw[:2000], "parse_error": True}
@@ -77,6 +78,12 @@ def run_main_unit(target: str, user_requirements: str, history: str,
     parsed = _parse_result(result)
     if parsed.get("parse_error"):
         write_ui_log(f"[MAIN] ⚠️ 连续主线输出未通过 JSON 校验，已保留为观察文本")
+    elif runtime is not None:
+        evidence_ids = list(dict.fromkeys(
+            ref for item in parsed.get("hypothesis_updates", []) + parsed.get("findings", [])
+            for ref in item.get("evidence_ids", [])
+        ))
+        runtime.commit_decision(parsed, evidence_ids=evidence_ids)
     return {
         "strategy": parsed.get("reason") or str(result or ""),
         "operator_command": "",
