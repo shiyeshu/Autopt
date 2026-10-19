@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="760" viewBox="0 0 1400 760" role="img" aria-labelledby="title desc">
+  <title id="title">AutoPT mission protocol</title>
+  <desc id="desc">A mission starts with a persisted contract. MAIN executes test units, may search the local knowledge base for references, calls scoped tools through the execution gateway, records evidence, and finishes with complete_unit. The runtime then writes a report. SHADOW reviews events asynchronously without blocking MAIN.</desc>
+  <style>
+    .bg{fill:#f7f9fc}.title{font:700 30px Inter,Segoe UI,Arial,sans-serif;fill:#122033}.sub{font:400 14px Inter,Segoe UI,Arial,sans-serif;fill:#5a6b80}
+    .box{fill:#fff;stroke:#cbd6e4;stroke-width:1.5;rx:12}.start{fill:#eef6ff;stroke:#8bb8ea}.core{fill:#f3fbf7;stroke:#78c39d}
+    .decision{fill:#fff8ea;stroke:#e2b45d}.report{fill:#fdf3f7;stroke:#d79ab3}.data{fill:#f4f7f9;stroke:#9fb0c0}
+    .h{font:600 16px Inter,Segoe UI,Arial,sans-serif;fill:#18283b}.t{font:400 12.5px Inter,Segoe UI,Arial,sans-serif;fill:#42546a}
+    .mono{font:500 11.5px Consolas,monospace;fill:#4a5d72}.tag{font:700 10.5px Inter,Segoe UI,Arial,sans-serif;letter-spacing:.08em;fill:#4f6175}
+    .arrow{stroke:#6c8199;stroke-width:1.6;fill:none;marker-end:url(#a)}.dash{stroke:#a47b35;stroke-width:1.5;stroke-dasharray:6 5;fill:none;marker-end:url(#b)}
+    .label{font:600 11px Inter,Segoe UI,Arial,sans-serif;fill:#66788c}
+  </style>
+  <defs>
+    <marker id="a" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#6c8199"/></marker>
+    <marker id="b" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#a47b35"/></marker>
+  </defs>
+  <rect class="bg" width="1400" height="760"/>
+  <text class="title" x="40" y="50">Mission protocol</text>
+  <text class="sub" x="40" y="76">Authorization and budgets are persisted before the first model call. Every target action and decision stays traceable to evidence.</text>
+
+  <text class="tag" x="40" y="112">1 · CONTRACT</text>
+  <rect class="box start" x="40" y="126" width="230" height="84"/>
+  <text class="h" x="60" y="154">Task request</text>
+  <text class="t" x="60" y="176">targets · instruction · scene</text>
+  <text class="t" x="60" y="196">engine · shadow · limits</text>
+
+  <rect class="box core" x="310" y="126" width="290" height="84"/>
+  <text class="h" x="330" y="154">Persisted mission contract</text>
+  <text class="t" x="330" y="176">scope hosts / roots / exclusions</text>
+  <text class="t" x="330" y="196">completion mode · budget policy v3</text>
+
+  <rect class="box data" x="640" y="126" width="230" height="84"/>
+  <text class="h" x="660" y="154">SQLite + workspace</text>
+  <text class="t" x="660" y="176">contract · task state · logs</text>
+  <text class="t" x="660" y="196">isolated task directory</text>
+
+  <path class="arrow" d="M270,168 L310,168"/>
+  <path class="arrow" d="M600,168 L640,168"/>
+
+  <text class="tag" x="40" y="268">2 · MAIN TEST UNIT</text>
+  <rect class="box core" x="40" y="282" width="530" height="190"/>
+  <text class="h" x="60" y="310">ContinuousRuntime · MAIN</text>
+  <text class="t" x="60" y="334">Each unit is a bounded observation / hypothesis / verification step.</text>
+
+  <rect x="60" y="354" width="150" height="48" rx="8" fill="#fff" stroke="#a9d8bf"/><text class="mono" x="72" y="375">observe</text><text class="mono" x="72" y="392">hypothesis</text>
+  <rect x="228" y="354" width="150" height="48" rx="8" fill="#fff" stroke="#a9d8bf"/><text class="mono" x="240" y="375">tool_schema</text><text class="mono" x="240" y="392">plan action</text>
+  <rect x="396" y="354" width="150" height="48" rx="8" fill="#fff" stroke="#a9d8bf"/><text class="mono" x="408" y="375">run + evidence</text><text class="mono" x="408" y="392">complete_unit</text>
+  <text class="t" x="60" y="430">Preparation, knowledge search and reports do not consume test units.</text>
+  <text class="t" x="60" y="452">Interruptions are read at the next model-call checkpoint.</text>
+
+  <text class="tag" x="610" y="268">3 · EXECUTION</text>
+  <rect class="box" x="610" y="282" width="270" height="76"/>
+  <text class="h" x="630" y="310">ExecutionGateway</text>
+  <text class="t" x="630" y="334">typed invocation · scope re-check</text>
+  <rect class="box" x="920" y="282" width="250" height="76"/>
+  <text class="h" x="940" y="310">Tools / target</text>
+  <text class="t" x="940" y="334">HTTP · DNS · catalog · scripts</text>
+  <rect class="box data" x="1210" y="282" width="150" height="76"/>
+  <text class="h" x="1230" y="310">Evidence</text>
+  <text class="t" x="1230" y="334">event IDs</text>
+
+  <path class="arrow" d="M570,370 L610,320"/>
+  <path class="arrow" d="M880,320 L920,320"/>
+  <path class="arrow" d="M1170,320 L1210,320"/>
+
+  <text class="tag" x="40" y="536">4 · DECISION &amp; REPORT</text>
+  <rect class="box decision" x="40" y="550" width="300" height="88"/>
+  <text class="h" x="60" y="578">complete_unit decision</text>
+  <text class="t" x="60" y="600">continue · redirect · stop · report</text>
+  <text class="t" x="60" y="620">hypotheses · findings · evidence IDs</text>
+
+  <rect class="box report" x="380" y="550" width="300" height="88"/>
+  <text class="h" x="400" y="578">Automatic report stage</text>
+  <text class="t" x="400" y="600">confirmed findings only</text>
+  <text class="t" x="400" y="620">MD + HTML + machine-readable JSON</text>
+
+  <rect class="box" x="720" y="550" width="300" height="88"/>
+  <text class="h" x="740" y="578">Resume / user input</text>
+  <text class="t" x="740" y="600">running = interrupt</text>
+  <text class="t" x="740" y="620">stopped = resume + additional requirement</text>
+
+  <rect class="box shadow" x="1060" y="550" width="300" height="88"/>
+  <text class="h" x="1080" y="578">SHADOW review</text>
+  <text class="t" x="1080" y="600">async event review · suggestions</text>
+  <text class="t" x="1080" y="620">does not execute tools or block MAIN</text>
+
+  <path class="arrow" d="M180,472 L180,550"/>
+  <path class="arrow" d="M340,594 L380,594"/>
+  <path class="dash" d="M1285,358 L1300,550"/><text class="label" x="1258" y="492">event cursor</text>
+  <path class="dash" d="M570,472 L720,550"/><text class="label" x="598" y="522">user input</text>
+
+  <text class="tag" x="40" y="704">INVARIANTS</text>
+  <text class="t" x="40" y="728">1. No target action without a persisted scope. 2. No finding without linked evidence. 3. Report generation never consumes a test unit.</text>
+  <text class="t" x="40" y="748">4. Limits are explicit; 0 test units means autonomous completion. 5. Unverified observations remain observations.</text>
+</svg>

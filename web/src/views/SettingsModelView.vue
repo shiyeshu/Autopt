@@ -68,8 +68,22 @@
 
             <div class="section-title">
               <el-icon color="#10b981"><DataAnalysis /></el-icon>
-              会话压缩配置（长任务上下文优化）
+              MAIN 上下文窗口
             </div>
+            <el-alert type="info" :closable="false" class="rag-tip"
+              title="按实际使用模型的上下文窗口填写，支持 1M 时可填 1000000。仅接近窗口阈值才归档早期历史，近期原文保留；保存会话不会压缩。用量为估算，含工具参数；预留空间供工具定义和模型输出。此处与任务累计 Token 预算独立。" />
+            <div class="form-grid">
+              <el-form-item label="MAIN 上下文窗口（Token，默认 128000）">
+                <el-input v-model="env['MAIN_CONTEXT_WINDOW_TOKENS']" type="number" :min="4096" :max="4000000" placeholder="128000" />
+              </el-form-item>
+              <el-form-item label="触发归档的窗口占比（%，默认 80）">
+                <el-input v-model="env['MAIN_CONTEXT_TRIGGER_PCT']" type="number" :min="50" :max="90" placeholder="80" />
+              </el-form-item>
+              <el-form-item label="归档后保留的窗口占比（%，默认 50）">
+                <el-input v-model="env['MAIN_CONTEXT_RETAIN_PCT']" type="number" :min="10" :max="80" placeholder="50" />
+              </el-form-item>
+            </div>
+            <div class="section-title">传统多角色引擎：按轮次压缩</div>
             <el-alert
               type="info"
               :closable="false"
@@ -132,6 +146,19 @@
                 <el-input v-model="env[f.key]" />
               </el-form-item>
             </div>
+            <el-alert :closable="false" type="info" title="保存工具目录后自动建立本机能力档案；任务按需读取参数，帮助索引不等于已具备执行适配器。" />
+            <div style="margin:16px 0">
+              <el-button :loading="catalogJob.status === 'running'" @click="refreshCatalog">刷新工具目录</el-button>
+              <span style="margin-left:12px">发现状态：{{ catalogJob.status || '未开始' }} {{ catalogJob.error || '' }}</span>
+            </div>
+            <el-table :data="catalogTools" size="small">
+              <el-table-column prop="tool_id" label="工具" width="110" />
+              <el-table-column prop="description" label="用途" />
+              <el-table-column label="能力状态" width="150">
+                <template #default="{ row }">{{ row.executable ? '执行就绪' : (row.status === 'ready' ? '帮助已索引' : row.status) }}</template>
+              </el-table-column>
+              <el-table-column prop="entrypoint" label="本机入口" show-overflow-tooltip />
+            </el-table>
           </el-tab-pane>
         </el-tabs>
       </el-form>
@@ -140,13 +167,32 @@
 </template>
 
 <script setup>
-import { ref, onActivated } from 'vue'
+import { ref, onActivated, onBeforeUnmount, onDeactivated } from 'vue'
 import { settingsApi, agentApi } from '../api'
 
 const env = ref({})
 const loading = ref(false)
 const saving = ref(false)
 const activeTab = ref('model')
+const catalogTools = ref([])
+const catalogJob = ref({})
+let catalogTimer
+async function loadCatalog() {
+  try {
+    const { data } = await settingsApi.catalog()
+    catalogTools.value = data.tools || []
+    catalogJob.value = data.discovery || {}
+    clearTimeout(catalogTimer)
+    if (catalogJob.value.status === 'running') catalogTimer = setTimeout(loadCatalog, 2000)
+  } catch (_) { /* global request handler displays failures */ }
+}
+async function refreshCatalog() {
+  await settingsApi.discover()
+  await loadCatalog()
+}
+onActivated(loadCatalog)
+onDeactivated(() => clearTimeout(catalogTimer))
+onBeforeUnmount(() => clearTimeout(catalogTimer))
 
 // Agent 角色动态加载（含内置新角色 + 用户自定义角色）
 const agentRoles = ref([])
@@ -182,6 +228,7 @@ function allFields() {
     ...pathFields.map((f) => f.key),
     ...ragFields.map((f) => f.key),
     'COMPRESS_ENABLED', 'COMPRESS_MIN_ROUNDS', 'COMPRESS_THRESHOLD_PCT',
+    'MAIN_CONTEXT_WINDOW_TOKENS', 'MAIN_CONTEXT_TRIGGER_PCT', 'MAIN_CONTEXT_RETAIN_PCT',
   ]
   for (const r of agentRoles.value) {
     fields.push(r.key + '_MODEL', r.key + '_API_KEY', r.key + '_BASE_URL')
@@ -199,6 +246,8 @@ async function loadAgents() {
   } catch (e) {
     // 拉取失败时回退内置角色，保证设置页可用
     agentRoles.value = [
+      { key: 'MAIN', label: '连续主线 (MAIN)' },
+      { key: 'SHADOW', label: '异步审查 (SHADOW)' },
       { key: 'STRATEGIST', label: '渗透指挥官' },
       { key: 'DEPUTY', label: '副指挥官' },
       { key: 'OPERATOR', label: '战术执行专家' },
@@ -236,6 +285,7 @@ async function save() {
     const res = await settingsApi.save(updates)
     ElMessage.success(`已保存 ${res.data.saved.length} 项设置，重启生效`)
     await load()
+    await loadCatalog()
   } finally {
     saving.value = false
   }

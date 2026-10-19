@@ -4,6 +4,8 @@
 > 本文按 **「CI Runner 的位置」** 分类，覆盖所有组合，每种情况给出可直接复制的配置。
 > 调用协议统一为 REST v1（`/api/v1/*`，异步任务模型：提交 → 轮询 → 取结果）。
 
+> **GitLab 现状：** 已支持 GitLab CI 通过 REST v1 提交、轮询和获取 AutoPT 任务；尚未实现原生读取 GitLab Issue / Merge Request、回写评论、标签或流水线状态。
+
 ---
 
 ## 0. 决策树（先定位你的情况）
@@ -47,7 +49,7 @@ AutoPT 部署在哪？
 
 ```bash
 curl -s "$AUTOPT_URL/api/v1/health"
-# {"ok":true,"app":"AutoPT","api":"v1","version":"2.0"}
+# {"ok":true,"app":"AutoPT","api":"v1","version":"2.1.5"}
 ```
 
 **3. 通用流水线脚本**：放到调用方仓库 `scripts/autopt_scan.sh`（所有情况复用，差异只在 `AUTOPT_URL` 怎么填）：
@@ -66,7 +68,7 @@ POLL_MAX="${POLL_MAX:-240}"                           # 约 60 分钟上限
 echo "== [1/3] 提交任务: $TARGET =="
 TASK=$(curl -sf -X POST "$BASE/api/v1/missions" \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-  -d "{\"target\":\"$TARGET\",\"max_rounds\":$MAX_ROUNDS,\"requirement\":\"$REQUIREMENT\",\"project_name\":\"ci\"}" \
+  -d "{\"target\":\"$TARGET\",\"max_rounds\":$MAX_ROUNDS,\"requirement\":\"$REQUIREMENT\",\"engine\":\"continuous\",\"shadow_review\":\"off\",\"project_name\":\"ci\"}" \
   | python3 -c "import sys,json;print(json.load(sys.stdin)['task_id'])")
 echo "task_id=$TASK"
 

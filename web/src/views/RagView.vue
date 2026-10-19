@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <h2>RAG 知识库</h2>
-        <p class="page-desc">从历史会话收录经验，任务自动检索注入；支持手动收录与检索验证</p>
+        <p class="page-desc">从历史会话收录经验，连续主线可按需检索；支持手动收录、导入导出与检索验证</p>
       </div>
       <div class="head-actions">
         <el-upload

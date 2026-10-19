@@ -105,7 +105,7 @@ export function stripReplyPrefix(content) {
   return content
     .split('\n')
     .map((line) => {
-      const m = line.match(/💬\s*[\u4e00-\u9fff]+\s*返回:\s*([\s\S]*)/)
+      const m = line.match(/💬\s*[^:]+?\s*(?:最终)?返回:\s*([\s\S]*)/)
       return m ? m[1] : line
     })
     .join('\n')
@@ -122,4 +122,88 @@ export function stripMdHeadings(text) {
 
 export function decodeLineBreaks(text) {
   return String(text).replace(/⏎/g, '\n')
+}
+
+const SIMPLE_ACTIONS = {
+  http_request: '正在请求目标并检查响应',
+  read_artifact: '正在读取已保存的测试证据',
+  analyze_artifact: '正在分析测试证据',
+  tool_schema: '正在确认工具用法',
+  run_catalog_tool: '正在执行测试工具',
+  execution_tool: '正在执行测试脚本',
+  file_read_tool: '正在读取文件',
+}
+
+function brief(text) {
+  const clean = String(text || '').replace(/```[\s\S]*?(?:```|$)/g, '')
+    .replace(/rev_[a-f0-9]+/g, '').replace(/evt_[a-f0-9]+/g, '')
+    .replace(/[*`#]/g, '').replace(/\s+/g, ' ').trim()
+  return clean.length > 280 ? clean.slice(0, 280) + '…' : clean
+}
+
+// Project existing log rows without losing the detailed stream on mode changes.
+export function simpleTerminalRows(rows) {
+  const output = []
+  for (const row of rows) {
+    let content = row.content || ''
+    let role = row.role
+    let prefix = ''
+    if (role === 'thought' || role === 'exec') continue
+    if (role === 'reply') {
+      const text = (row.mdBody || '').trim()
+      if (/^(?:```(?:json)?\s*)?\{/.test(text)) {
+        try {
+          const decision = JSON.parse(text.replace(/^```(?:json)?\s*/, '').replace(/```\s*$/, ''))
+          content = decision.reason || decision.summary || ''
+        } catch (_) { continue }
+      } else {
+        content = text.replace(/\{\s*"decision"[\s\S]*$/, '')
+      }
+      role = 'agent'
+      prefix = '主线'
+    } else if (role === 'tool') {
+      const name = content.match(/调用工具 \[([^\]]+)\]/)?.[1]
+      if (name === 'complete_unit') continue
+      content = SIMPLE_ACTIONS[name] || '正在执行任务动作'
+      role = 'agent'
+      prefix = '动作'
+    } else if (role === 'error' || /^\[WARN\]/.test(content)) {
+      prefix = '异常'
+      role = 'error'
+    } else if (/^\[USER\]/.test(content)) {
+      content = content.replace(/^\[USER\]\s*/, '')
+      prefix = '人工指令'
+      role = 'result'
+    } else if (/^\[MAIN\]/.test(content)) {
+      if (!/单元结论|下一步|失败|未通过|不扣/.test(content)) continue
+      content = content.replace(/^\[MAIN\]\s*/, '')
+      if (content.includes('输出未通过 JSON 校验')) content = '本次回复格式不规范，原文已保留'
+      prefix = '主线'
+      role = 'agent'
+    } else if (/^\[SHADOW\]/.test(content)) {
+      if (/已排队|审查开始|开始审查/.test(content)) content = '后台审查正在进行'
+      else if (/审查完成/.test(content)) content = '后台审查已完成' + (content.match(/，(\d+) 条建议/) ? `，${content.match(/，(\d+) 条建议/)[1]} 条建议` : '')
+      else if (/失败|过期/.test(content)) content = /失败/.test(content) ? '后台审查失败，详情见异步审查' : '后台审查快照已过期'
+      else continue
+      prefix = '审查'
+      role = 'result'
+    } else if (/Continuous unit \d+/.test(content)) {
+      content = content.replace(/Continuous unit (\d+(?:\/\d+)?)/, '测试单元 $1').replace(/完成: \w+/, '完成')
+      prefix = '进度'
+      role = 'result'
+    } else if (/报告.*(?:生成|失败)|任务启动|任务完成|任务失败|任务已停止/.test(content)) {
+      content = /报告已生成/.test(content) ? '报告已更新，可在报告中心查看' : content
+      prefix = '任务'
+    } else if (role === 'agent') {
+      if (/正在调用模型 API/.test(content)) continue
+      content = content.replace(/MAIN 已接管任务，开始分析.*/, '正在分析目标并规划测试')
+      prefix = '主线'
+    } else continue
+    content = brief(content)
+    if (!content) continue
+    const previous = output.at(-1)
+    if (previous?.content === content && previous.prefix === prefix) continue
+    output.push({ id: row.id, role, prefix, content })
+  }
+  return output
 }

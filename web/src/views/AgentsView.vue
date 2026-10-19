@@ -80,7 +80,7 @@
         <el-table-column label="操作" width="230" fixed="right">
           <template #default="{ row }">
             <el-button size="small" @click="openEdit(row)">编辑</el-button>
-            <el-button size="small" :type="row.enabled ? 'warning' : 'success'" plain @click="toggle(row)">
+            <el-button size="small" :disabled="row.key === 'main'" :type="row.enabled ? 'warning' : 'success'" plain @click="toggle(row)">
               {{ row.enabled ? '停用' : '激活' }}
             </el-button>
             <el-button v-if="!row.is_builtin" size="small" type="danger" plain @click="remove(row)">删除</el-button>
@@ -109,11 +109,11 @@
           <el-input v-model="form.backstory" type="textarea" :rows="5" />
         </el-form-item>
         <el-form-item label="工具列表（逗号分隔）">
-          <el-input v-model="form.toolsText" placeholder="file_read_tool, execution_tool" />
-          <div class="form-tip">可用工具参考：{{ AVAILABLE_TOOLS.join('、') }}</div>
+          <el-input v-model="form.toolsText" :disabled="['main', 'shadow'].includes(editing?.key)" placeholder="file_read_tool, execution_tool" />
+          <div class="form-tip">连续主线通过工具目录选择能力；审查角色只读。兼容角色可用工具：{{ AVAILABLE_TOOLS.join('、') }}</div>
         </el-form-item>
         <el-form-item label="启用">
-          <el-switch v-model="form.enabled" />
+          <el-switch v-model="form.enabled" :disabled="editing?.key === 'main'" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -130,8 +130,7 @@ import { agentApi } from '../api'
 
 const AVAILABLE_TOOLS = [
   'file_read_tool', 'file_write_tool', 'execution_tool', 'list_custom_tool',
-  'http_get_tool', 'http_post_tool', 'dns_lookup_tool', 'port_probe_tool',
-  'whois_lookup_tool',
+  'get_skill_content_tool',
 ]
 
 const agents = ref([])

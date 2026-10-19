@@ -104,7 +104,7 @@
     <el-dialog v-model="resumeVisible" :title="`恢复会话 - ${currentTask?.title || ''}`" width="620px">
       <div class="resume-info">
         <div>目标: <span class="mono">{{ currentTask?.target }}</span></div>
-        <div>状态: {{ statusText(currentTask?.status) }} · 轮次 {{ currentTask?.current_round }}/{{ currentTask?.max_rounds }}</div>
+        <div>状态: {{ statusText(currentTask?.status) }} · 测试单元 {{ currentTask?.current_round }}/{{ currentTask?.max_rounds || '不限制' }}</div>
       </div>
       <el-collapse style="margin: 10px 0">
         <el-collapse-item title="历史上下文预览（最近 20 条）">

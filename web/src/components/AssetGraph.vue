@@ -1,121 +1,73 @@
 <template>
   <div class="graph-wrap">
-    <div v-if="!assets.length" class="graph-empty">
+    <div v-if="!graphData.nodes.length" class="graph-empty">
       <el-empty description="暂无资产，任务运行中会自动积累" :image-size="70" />
     </div>
-    <div v-else ref="chartRef" class="graph-chart"></div>
+    <div v-show="graphData.nodes.length" ref="chartRef" class="graph-chart"></div>
+    <el-dialog v-model="detailVisible" title="资产证据" width="min(720px,90vw)">
+      <div v-if="selectedAsset">
+        <p>{{ selectedAsset.value }}</p>
+        <p>来源：{{ selectedAsset.source || '历史数据' }}</p>
+        <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ selectedAsset.detail }}</pre>
+        <el-button v-if="taskId && selectedAsset.source?.startsWith('evt_')" @click="loadEvidence">读取来源证据</el-button>
+        <pre v-if="evidencePreview" style="max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">{{ evidencePreview }}</pre>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 // ECharts 按需引入（减小 bundle）
 import * as echarts from 'echarts/core'
 import { GraphChart } from 'echarts/charts'
 import { TooltipComponent, LegendComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
+import { settingsApi } from '../api'
+import { buildAssetGraph, ASSET_TYPES, ASSET_COLORS as TYPE_COLORS, ASSET_LABELS as TYPE_LABELS } from '../utils/assetGraphData'
 echarts.use([GraphChart, TooltipComponent, LegendComponent, CanvasRenderer])
 
 const props = defineProps({
   assets: { type: Array, default: () => [] },
+  taskId: { type: Number, default: null },
 })
 
 const chartRef = ref(null)
+const detailVisible = ref(false)
+const selectedAsset = ref(null)
+const evidencePreview = ref('')
+async function loadEvidence() {
+  const { data } = await settingsApi.evidence(props.taskId, selectedAsset.value.source)
+  evidencePreview.value = data.preview || data.event?.summary || '无预览'
+}
 let chart = null
 let resizeObserver = null
 
-const TYPE_COLORS = {
-  ip: '#0ea5e9',
-  domain: '#10b981',
-  port: '#f59e0b',
-  url: '#8b5cf6',
-}
-
-const TYPE_LABELS = {
-  ip: 'IP',
-  domain: '域名',
-  port: '端口',
-  url: 'URL',
-}
-
-// 从 URL 提取 host（ip 或域名）
-function urlHost(url) {
-  try {
-    return new URL(url).hostname
-  } catch (e) {
-    const m = String(url).match(/https?:\/\/([^/:\s]+)/)
-    return m ? m[1] : ''
-  }
-}
-
-function buildGraph() {
-  const nodes = []
-  const edges = []
-  const nodeMap = new Map()
-  const types = ['ip', 'domain', 'port', 'url']
-
-  // 节点：每种类型一批（同类型值去重）
-  for (const type of types) {
-    const seen = new Set()
-    for (const a of props.assets) {
-      if (a.asset_type !== type || seen.has(a.value)) continue
-      seen.add(a.value)
-      const name = a.value
-      nodeMap.set(`${type}:${name}`, nodes.length)
-      nodes.push({
-        name,
-        category: type,
-        value: TYPE_LABELS[type],
-        symbolSize: type === 'port' ? 26 : type === 'ip' ? 34 : 30,
-      })
-    }
-  }
-
-  // 边：URL → host（ip/域名 节点）
-  for (const a of props.assets) {
-    if (a.asset_type !== 'url') continue
-    const host = urlHost(a.value)
-    if (!host) continue
-    const target = nodeMap.has(`ip:${host}`)
-      ? nodeMap.get(`ip:${host}`)
-      : nodeMap.has(`domain:${host}`)
-        ? nodeMap.get(`domain:${host}`)
-        : -1
-    if (target >= 0 && nodeMap.has(`url:${a.value}`)) {
-      edges.push({ source: nodeMap.get(`url:${a.value}`), target })
-    }
-  }
-
-  // 端口关联：端口记录格式 "8080/tcp"，尝试关联到 ip/domain（通过 detail 字段存 host）
-  for (const a of props.assets) {
-    if (a.asset_type !== 'port') continue
-    const host = a.detail // detail 存 host（port_probe 时写入）
-    if (host && nodeMap.has(`ip:${host}`)) {
-      const portName = a.value
-      if (nodeMap.has(`port:${portName}`)) {
-        edges.push({ source: nodeMap.get(`port:${portName}`), target: nodeMap.get(`ip:${host}`) })
-      }
-    }
-  }
-
-  return { nodes, edges }
-}
+const graphData = computed(() => buildAssetGraph(props.assets))
 
 function render() {
-  if (!chartRef.value) return
+  if (!chartRef.value || !chartRef.value.clientWidth) return
   if (!chart) {
     chart = echarts.init(chartRef.value)
+    chart.on('click', (params) => {
+      if (params.data?.asset) {
+        selectedAsset.value = params.data.asset
+        evidencePreview.value = ''
+        detailVisible.value = true
+      }
+    })
   }
-  const { nodes, edges } = buildGraph()
+  const { nodes, edges } = graphData.value
   chart.setOption(
     {
       tooltip: {
-        formatter: (p) => `<b>${TYPE_LABELS[p.data.category] || ''}</b><br/>${p.name}`,
+        renderMode: 'richText',
+        formatter: (p) => `${TYPE_LABELS[p.data.assetType] || ''}\n${p.name}`,
       },
       legend: {
-        data: ['IP', '域名', '端口', 'URL'],
+        data: ASSET_TYPES.map(type => TYPE_LABELS[type]),
         bottom: 8,
-        textStyle: { fontSize: 12 },
+        textStyle: { fontSize: 12, color: '#94a3b8' },
       },
       series: [
         {
@@ -140,14 +92,9 @@ function render() {
           lineStyle: { color: '#64748b', width: 1, curveness: 0.1, opacity: 0.45 },
           emphasis: { focus: 'adjacency', lineStyle: { width: 2 } },
           itemStyle: {
-            color: (p) => TYPE_COLORS[p.data.category] || '#64748b',
+            color: (p) => TYPE_COLORS[p.data.assetType] || '#64748b',
           },
-          categories: [
-            { name: 'IP' },
-            { name: '域名' },
-            { name: '端口' },
-            { name: 'URL' },
-          ],
+          categories: ASSET_TYPES.map(type => ({ name: TYPE_LABELS[type] })),
         },
       ],
     },
@@ -166,6 +113,7 @@ function setupResizeObserver() {
       // 容器可见（尺寸>0）时才 resize，避免 hidden 时 0 尺寸
       if (chartRef.value && chartRef.value.clientWidth > 0 && chartRef.value.clientHeight > 0) {
         resize()
+        render()
       }
     })
     resizeObserver.observe(chartRef.value)
@@ -174,8 +122,8 @@ function setupResizeObserver() {
 
 watch(
   () => props.assets,
-  () => render(),
-  { deep: false }
+  async () => { await nextTick(); render() },
+  { deep: true, flush: 'post' }
 )
 
 onMounted(() => {

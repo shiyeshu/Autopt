@@ -9,6 +9,7 @@
 import sys
 import os
 import re
+import json
 import base64
 import asyncio
 import subprocess
@@ -16,6 +17,7 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,6 +28,8 @@ from dotenv import load_dotenv
 
 from security import ensure_utf8_console, mission_control, file_write_lock
 from config import config
+from server_logging import configure_server_logging
+configure_server_logging()
 from logbus import logbus
 from auth import auth_manager
 
@@ -355,25 +359,34 @@ class MissionWorker:
             shadow_cursor = db.shadow_review_cursor(self.task_id)
         except Exception:
             actions, pending_reviews, active_locks, hypotheses, findings, event_cursor, shadow_cursor = [], [], [], [], [], 0, 0
+        task_record = db.get_task(self.task_id) or {}
+        scope = json.loads(task_record.get('task_contract_json') or '{}')
         return {
             "running": self.running,
             "status": self.status,
             "report": self.current_report,
             "last_error": self.last_error,
             "target": self.target,
+            "targets": scope.get('targets', [self.target]),
+            "start_mode": scope.get('start_mode', 'targets'),
+            "scope": {key: scope.get(key, []) for key in ('scope_hosts', 'scope_roots', 'excluded_hosts')},
             "task_id": self.task_id,
             "current_round": self.current_round,
-            "max_rounds": self.max_rounds,
+            "max_rounds": getattr(self, "display_max_rounds", self.max_rounds),
             "progress_summary": self.progress_summary,
             "engine": self.engine,
+            "effective_config": getattr(self, "effective_config", {}),
+            "report_status": (db.get_task(self.task_id) or {}).get("report_status", "pending"),
             "shadow_review": self.shadow_review,
             "main_state": self.main_state,
             "active_action": self.active_action or next((a for a in actions if a.get("status") == "running"), None),
             "actions": actions,
             "budget_usage": {**self.budget_usage, "shadow_tokens": db.shadow_token_usage(self.task_id) if self.task_id else 0},
+            "stop_reason": db.get_mission_runtime(self.task_id).get("checkpoint", {}).get("stop_reason"),
             "event_cursor": event_cursor,
             "shadow_cursor": shadow_cursor,
             "pending_reviews": pending_reviews,
+            "shadow_reviews": db.list_shadow_reviews(self.task_id, limit=20),
             "active_locks": active_locks,
             "hypotheses": hypotheses,
             "findings": findings,
@@ -405,6 +418,45 @@ class MissionWorker:
 
         指挥官全程在摘要链中，最后一轮决策（含"进入总结"）已随 mission_history 传入。
         """
+        if self.engine == "continuous":
+            task = db.get_task(task_id) or {}
+            if task.get("report_status") == "completed":
+                self.current_report = json.loads(task.get("report_json") or "{}")
+                return
+            self.main_state = "REPORTING"
+            db.update_task(task_id, report_status="running")
+            self._notify()
+            try:
+                from mission_report import generate_report
+                md_path, html_path = config.get_task_report_paths(target, task_id)
+                db.reserve_runtime_budget(task_id, "report_runs")
+                generate_report(task_id, md_path, html_path)
+                self.current_report = {"md": md_path, "html": html_path}
+                db.update_task(task_id, report_status="completed", report_json=json.dumps(self.current_report))
+                usage = db.get_mission_runtime(task_id).get("usage") or {}
+                self.budget_usage.update(usage)
+                termination = db.get_mission_runtime(task_id).get("checkpoint", {}).get("stop_reason") or {}
+                if termination.get("kind") == "budget":
+                    self.status = "stopped"
+                    self.main_state = "BUDGET_EXHAUSTED"
+                    self.progress_summary = termination["message"]
+                elif termination.get("kind") in {"agent_stop", "coverage_limit"}:
+                    self.status = "stopped"
+                    self.main_state = "STOPPED"
+                    self.progress_summary = termination["message"]
+                elif termination.get("kind") == "error" or (not usage.get("target_actions") and not self.stop_event.is_set()):
+                    self.status = "failed"
+                    self.last_error = self.last_error or "未完成目标测试，请查看任务诊断和覆盖限制"
+                else:
+                    self.status = "stopped" if self.stop_event.is_set() else "completed"
+                    if termination.get("kind") == "autonomous_complete":
+                        self.progress_summary = termination["message"]
+                self._write_log("[RESULT] 报告已生成；报告阶段不消耗测试单元")
+            except Exception:
+                db.update_task(task_id, report_status="failed")
+                raise
+            self._notify()
+            return
         if self.stop_event.is_set():
             self._write_log("[ERROR] ⏹ 任务已停止，跳过报告生成（可稍后继续）")
             return
@@ -415,7 +467,7 @@ class MissionWorker:
         self._write_log("[AGENT] 📊 生成报告...")
 
         # 问题3: 生成带时间戳的报告文件名
-        report_md_path, report_html_path = config.get_timestamped_report_paths(target)
+        report_md_path, report_html_path = config.get_task_report_paths(target, task_id)
         self._write_log(f"[INFO] 📄 报告将保存为: {os.path.basename(report_md_path)}")
 
         report_state = {
@@ -471,6 +523,9 @@ class MissionWorker:
         except Exception:
             pass
 
+        if self.current_report:
+            db.update_task(task_id, report_status="completed", report_json=json.dumps(self.current_report))
+
     def stop(self) -> bool:
         """请求停止本任务：置位停止事件 + 终止本任务子进程（不影响其他任务）。"""
         if self.running:
@@ -489,38 +544,99 @@ class MissionWorker:
         """连续主线模式：一个 Agent 在测试单元内自行调用工具和完成局部验证。"""
         from continuous_agent import run_main_unit
         from continuous_runtime import ContinuousRuntime
-        from execution_gateway import LiveExecutionGateway
-        from tools.custom_tools import execution_tool
+        from catalog_gateway import CatalogExecutionGateway
+        from mission_contract import in_scope
+        from runtime_limits import BudgetExhausted
+        task = db.get_task(task_id) or {}
+        contract = json.loads(task.get("task_contract_json") or "{}")
+        if not contract:
+            from mission_contract import build_contract
+            contract = build_contract(target, max_rounds)
+        limits = contract["budgets"]
         runtime = ContinuousRuntime(
-            task_id, LiveExecutionGateway(execution_tool.invoke),
+            task_id, CatalogExecutionGateway(task_id, contract, self.task_dir, self.stop_event),
+            scope_check=lambda inv: in_scope(str(inv.get("target") or inv.get("url") or ""), contract),
             stop_event=self.stop_event,
-            budget={"actions": max_rounds * 12, "tool_calls": max_rounds * 12},
+            budget={**limits, "actions": None}, contract=contract,
         )
+        runtime.checkpoint.pop("stop_reason", None)
+        db.save_runtime_checkpoint(task_id, runtime.checkpoint)
         round_state = {}
         user_reqs = ""
-        for i in range(1, max_rounds + 1):
+        unit_base = runtime.usage.get("test_units", 0)
+        attempts = 0
+        idle_attempts = 0
+        while limits["test_units"] is None or runtime.usage.get("test_units", 0) < limits["test_units"]:
             if self.stop_event.is_set():
                 break
-            cur_round = round_base + i
+            attempts += 1
+            if max_rounds and attempts > max_rounds + 3:
+                runtime.checkpoint["stop_reason"] = {"kind": "coverage_limit",
+                    "message": "测试未完成：多次准备或工具失败未能推进目标验证，请检查执行链路或补充条件。"}
+                db.save_runtime_checkpoint(task_id, runtime.checkpoint)
+                db.append_mission_event(task_id, "diagnostic", summary="连续准备/空转达到上限，结束测试")
+                break
+            cur_round = round_base + runtime.usage.get("test_units", 0) - unit_base + 1
             self.current_round = cur_round
             self.main_state = "OBSERVING"
-            self.budget_usage["rounds"] = int(self.budget_usage.get("rounds", 0)) + 1
             try:
                 user_reqs = db.get_task_requirements(task_id) or ""
             except Exception:
                 user_reqs = ""
-            self._write_log(f"🔥 Continuous unit {cur_round}/{round_base + max_rounds} 开始")
-            round_state = run_main_unit(
-                target, user_reqs, mission_history, cur_round,
-                round_base + max_rounds,
-                runtime=runtime,
-            )
+            unit_label = str(round_base + max_rounds) if max_rounds else "AI 自主结束"
+            self._write_log(f"[RESULT] Continuous unit {cur_round}/{unit_label} 开始")
+            self._notify()
+            before = runtime.usage.get("target_actions", 0)
+            try:
+                runtime._check_stopped()
+                round_state = run_main_unit(
+                    target, user_reqs, mission_history, cur_round,
+                    round_base + max_rounds if max_rounds else 0, runtime=runtime,
+                )
+            except BudgetExhausted as exc:
+                reason = exc.to_dict()
+                runtime.checkpoint["stop_reason"] = reason
+                db.save_runtime_checkpoint(task_id, runtime.checkpoint)
+                db.append_mission_event(task_id, "diagnostic", payload=reason, summary=reason["message"])
+                self._write_log("[BUDGET] " + reason["message"])
+                round_state = {"main_decision": {"decision": "stop", "reason": reason["message"]}, "budget_stop": True,
+                               "progress_summary": reason["message"]}
+            except PermissionError as exc:
+                db.append_mission_event(task_id, "diagnostic", summary=str(exc)[:500])
+                break
+            if runtime.usage.get("target_actions", 0) > before:
+                runtime._reserve_budget("test_units")
+                idle_attempts = 0
+            else:
+                idle_attempts += 1
+                self._write_log("[MAIN] 本次仅准备或工具失败，不扣测试单元")
+            self.current_round = round_base + runtime.usage.get("test_units", 0) - unit_base
+            self.budget_usage["rounds"] = runtime.usage.get("test_units", 0)
             self.main_state = "DECIDING"
             self.budget_usage.update(runtime.usage)
             self.progress_summary = str(round_state.get("progress_summary") or "")[:80]
             self._notify()
             try:
                 parsed = round_state.get("main_decision") or {}
+                if not round_state.get("budget_stop"):
+                    from mission_exploration import review_completion
+                    parsed = review_completion(runtime, parsed)
+                    round_state["main_decision"] = parsed
+                    round_state["inspector_report"] = json.dumps(parsed, ensure_ascii=False)
+                    round_state["progress_summary"] = parsed.get("next_intent", "")
+                if max_rounds and idle_attempts >= 3 and parsed.get("decision") not in {"stop", "report"}:
+                    runtime.checkpoint["stop_reason"] = {"kind": "coverage_limit",
+                        "message": "连续三次推进未产生新的目标动作，任务暂时停止；测试覆盖尚未完成，请检查阻塞原因或补充条件。"}
+                    parsed["decision"] = "stop"
+                    db.save_runtime_checkpoint(task_id, runtime.checkpoint)
+                if parsed.get("runtime_error"):
+                    self.last_error = parsed["runtime_error"]
+                    runtime.checkpoint["stop_reason"] = {"kind": "error", "message": self.last_error}
+                    db.save_runtime_checkpoint(task_id, runtime.checkpoint)
+                elif parsed.get("decision") == "stop" and not round_state.get("budget_stop") and runtime.checkpoint.get("stop_reason", {}).get("kind") not in {"coverage_limit", "autonomous_complete"}:
+                    runtime.checkpoint["stop_reason"] = {"kind": "agent_stop",
+                        "message": "主线提前停止：" + str(parsed.get("reason") or parsed.get("next_intent") or "未提供原因")[:2000]}
+                    db.save_runtime_checkpoint(task_id, runtime.checkpoint)
                 for hyp in parsed.get("hypothesis_updates") or []:
                     if isinstance(hyp, dict) and hyp.get("id"):
                         db.upsert_hypothesis(
@@ -544,15 +660,21 @@ class MissionWorker:
                     str(round_state.get("inspector_report") or round_state.get("strategy") or ""),
                     agent_name="连续主线", round=cur_round,
                 )
-                db.update_task(task_id, current_round=cur_round)
+                db.update_task(task_id, current_round=self.current_round)
+                from task_logging import take_trace
+                trace = take_trace(task_id)
+                if trace:
+                    db.add_message(task_id, "trace", "\n".join(_merge_trace_lines(trace)),
+                                   agent_name="思考与回复", round=cur_round)
             except Exception:
                 pass
             try:
-                from task_logging import take_tool_results as _tt
-                _extract_assets_from_tool_results(project_id, task_id, _tt(task_id))
+                from mission_assets import sync_assets
+                sync_assets(task_id, contract)
             except Exception:
                 pass
-            if self.shadow_review == "async":
+            shadow_agent = agent_manager.agent_manager.get_agent("shadow") or {}
+            if not round_state.get("budget_stop") and self.shadow_review == "async" and shadow_agent.get("enabled", False):
                 try:
                     from shadow_review import schedule_if_needed, expire_stale_reviews, run_review_async
                     expire_stale_reviews(task_id, __import__("database").mission_event_cursor(task_id))
@@ -572,7 +694,8 @@ class MissionWorker:
                     self._write_log(f"[SHADOW] ⚠️ 审查调度失败: {str(exc)[:160]}")
             decision = (round_state.get("main_decision") or {}).get("decision", "continue")
             self.main_state = "REPORTING" if decision == "report" else ("STOPPED" if decision == "stop" else "OBSERVING")
-            self._write_log(f"[RESULT] ✅ Continuous unit {cur_round} 完成: {decision}")
+            if not round_state.get("budget_stop"):
+                self._write_log(f"[RESULT] ✅ Continuous unit {cur_round} 完成: {decision}")
             if decision in ("stop", "report"):
                 break
         return mission_history, round_state
@@ -595,7 +718,7 @@ class MissionWorker:
         try:
             if not os.environ.get("OPENAI_API_KEY") and not any(
                 os.environ.get(f"{role}_API_KEY")
-                for role in ["STRATEGIST", "DEPUTY", "OPERATOR", "INSPECTOR"]
+                for role in (["MAIN"] if self.engine == "continuous" else ["STRATEGIST", "DEPUTY", "OPERATOR", "INSPECTOR"])
             ):
                 raise ValueError("API Keys not found!")
 
@@ -613,8 +736,7 @@ class MissionWorker:
                 mission_history, round_state = self._run_continuous(
                     target, max_rounds, task_id, project_id, mission_history, round_base
                 )
-                if not self.stop_event.is_set():
-                    self._finalize_report(mission_history, round_state, target, task_id, project_id)
+                self._finalize_report(mission_history, round_state, target, task_id, project_id)
                 return
 
             # 循环检测状态（防 AI 重复循环）
@@ -861,18 +983,62 @@ class MissionManager:
         self._workers: dict = {}
         self._lock = threading.Lock()
         self.active_task_id = None
+        self._start_lock = threading.Lock()
 
     def _get(self, task_id):
         with self._lock:
             return self._workers.get(task_id)
 
-    def start(self, target: str, max_rounds: int,
+    def start(self, *args, **kwargs):
+        with self._start_lock:
+            return self._start(*args, **kwargs)
+
+    def _start(self, target: str = '', max_rounds: int = 50,
               project_id=None, task_title: str = "", resume_task_id=None, scene_id=None,
-              requirement: str = "", debate_limit: int = 3, engine: str = "legacy",
-              shadow_review: str = "off"):
+              requirement: str = "", debate_limit: int = 3, engine: str | None = None,
+              shadow_review: str | None = None, budgets: dict | None = None,
+              start_mode: str | None = None, targets: list[str] | None = None):
         target = (target or "").strip()
-        if not target:
-            raise ValueError("目标不能为空")
+        if not 0 <= int(max_rounds) <= 1000:
+            raise ValueError("测试单元必须在 0..1000 之间，0 表示 AI 自主结束")
+        prior = db.get_task(resume_task_id) if resume_task_id else None
+        if resume_task_id and not prior:
+            raise ValueError("续跑任务不存在")
+        active = self._get(resume_task_id) if prior else None
+        if active and active.running:
+            raise RuntimeError("该任务仍在运行，请使用插话或先停止任务")
+        engine = engine or (prior.get("engine", "legacy") if prior else "continuous")
+        shadow_review = shadow_review or (prior.get("shadow_review", "off") if prior else "off")
+        if engine not in {"legacy", "continuous"} or shadow_review not in {"off", "async"}:
+            raise ValueError("无效的引擎或影子审查配置")
+        if int(max_rounds) == 0 and engine != "continuous":
+            raise ValueError("AI 自主结束仅支持连续主线引擎")
+        from mission_contract import build_contract, inherited_budget_overrides
+        inherited = json.loads(prior.get("task_contract_json") or "{}") if prior else {}
+        from mission_scope import resolve_start_scope
+        start_mode = start_mode or inherited.get('start_mode', 'targets')
+        if engine == 'legacy' and start_mode == 'language':
+            raise ValueError('自然语言任务请使用连续主线引擎')
+        target, scope = resolve_start_scope(target, targets, start_mode, requirement, inherited)
+        if engine == 'legacy' and len(scope['targets']) != 1:
+            raise ValueError('多目标任务请使用连续主线引擎')
+        inherited_limits = inherited_budget_overrides(inherited)
+        contract = build_contract(target, int(max_rounds), {**inherited_limits, **scope,
+            "allow_unmetered_tools": inherited.get("allow_unmetered_tools", False),
+            **(budgets or {})}) if engine == "continuous" else {}
+        if contract:
+            contract["allowance_budgets"] = dict(contract["budgets"])
+        if prior:
+            contract["resume_of"] = prior["id"]
+        resuming = bool(prior and prior.get("engine") == engine == "continuous")
+        if resuming and target != prior["target"]:
+            raise ValueError("续跑不能修改目标；新目标请新建任务")
+        prior_usage = db.get_mission_runtime(prior["id"]).get("usage", {}) if resuming else {}
+        if resuming:
+            for key in contract["budgets"]:
+                if key != "wall_seconds" and contract["budgets"][key] is not None:
+                    contract["budgets"][key] += int(prior_usage.get(key, 0))
+            project_id = prior.get("project_id")
 
         # 清理已结束的 worker（保留最近 5 个）
         self.cleanup()
@@ -895,9 +1061,18 @@ class MissionManager:
             debate_limit = max(0, int(debate_limit))
         except Exception:
             debate_limit = 3
-        task_id = db.create_task(project_id, task_title or target, target, max_rounds=int(max_rounds))
+        task_id = prior["id"] if resuming else db.create_task(project_id, task_title or target, target, max_rounds=int(max_rounds))
+        effective = {"engine": engine, "shadow_review": shadow_review, "completion_mode": contract.get("completion_mode", "bounded"), "budgets": contract.get("budgets", {})}
+        db.update_task(task_id, engine=engine, shadow_review=shadow_review,
+                       effective_config_json=json.dumps(effective), task_contract_json=json.dumps(contract),
+                       status="running", report_status="pending",
+                       max_rounds=((int(prior.get("current_round") or 0) if resuming else 0) + int(max_rounds)) if max_rounds else 0)
+        if resuming:
+            db.configure_runtime_budget(task_id, {**contract["budgets"], "actions": None})
+            for action in db.list_actions(task_id, statuses=["running"], limit=1000):
+                db.update_action(task_id, action["action_id"], "unknown")
         # AI 自动任务标题（未手动指定标题时后台生成，不阻塞启动；失败回退 target）
-        if not (task_title or "").strip():
+        if not prior and not (task_title or "").strip():
             threading.Thread(
                 target=_auto_title_worker,
                 args=(task_id, target, requirement or ""),
@@ -905,7 +1080,8 @@ class MissionManager:
                 name=f"auto-title-{task_id}",
             ).start()
         try:
-            db.add_message(task_id, "user", f"目标: {target}，安全上限: {max_rounds} 轮")
+            unit_description = f"{max_rounds} 个测试单元" if max_rounds else "不限制测试单元，AI 自主结束"
+            db.add_message(task_id, "user", f"目标: {target}，结束方式: {unit_description}")
             if debate_limit:
                 db.update_task(task_id, debate_limit=debate_limit)
         except Exception:
@@ -937,15 +1113,15 @@ class MissionManager:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         for p, tag in ((ui_log_path, "UI"), (core_log_path, "CORE")):
             with file_write_lock:
-                with open(p, "w", encoding="utf-8") as f:
+                with open(p, "a" if resuming else "w", encoding="utf-8") as f:
                     f.write(f"=== {tag} 日志启动 {now_str} ===\n")
                     f.write(f"目标: {target}\n")
-                    f.write(f"最大轮次数: {max_rounds}\n")
+                    f.write(f"测试单元上限: {max_rounds if max_rounds else '不限制（AI 自主结束）'}\n")
                     f.write("=" * 80 + "\n\n")
 
         # 启动即注入的用户需求（续跑/新任务通用）：持久化 + 写日志标记
         # 续跑时先继承原任务的完整需求链，再追加本次需求
-        if resume_task_id:
+        if resume_task_id and not resuming:
             try:
                 old_reqs = db.get_task_requirements(resume_task_id)
                 if old_reqs.strip():
@@ -973,7 +1149,10 @@ class MissionManager:
             debate_limit=debate_limit,
             shadow_review=shadow_review,
         )
-        worker.engine = "continuous" if str(engine or "legacy").lower() == "continuous" else "legacy"
+        worker.engine = engine
+        worker.effective_config = effective
+        worker.display_max_rounds = int((db.get_task(task_id) or {}).get("max_rounds") or max_rounds)
+        worker.current_round = int(resume_ctx.get("round_base") or 0)
         worker.running = True
         worker.status = "running"
         with self._lock:
@@ -981,6 +1160,7 @@ class MissionManager:
         self.active_task_id = task_id
 
         worker._write_log(f"🚀 任务启动 - 目标: {target}")
+        worker._write_log(f"[ENGINE] engine={engine}; shadow_review={shadow_review}; 报告不消耗测试单元")
         if scene_name:
             worker._write_log(f"🎯 场景: {scene_name}")
         if resume_task_id:
@@ -1011,6 +1191,10 @@ class MissionManager:
         worker = self._get(tid)
         if worker:
             return worker.to_dict()
+        if tid:
+            archived = next((s for s in self.list_status() if s.get("task_id") == tid), None)
+            if archived:
+                return archived
         return {
             "running": False, "status": "idle",
             "report": {"md": "", "html": ""}, "last_error": "",
@@ -1029,9 +1213,19 @@ class MissionManager:
                 if t["id"] in known:
                     continue
                 out.append({
+                    'targets': json.loads(t.get('task_contract_json') or '{}').get('targets', [t.get('target')]),
+                    'start_mode': json.loads(t.get('task_contract_json') or '{}').get('start_mode', 'targets'),
+                    'scope': {key: json.loads(t.get('task_contract_json') or '{}').get(key, []) for key in ('scope_hosts', 'scope_roots', 'excluded_hosts')},
                     "running": False,
                     "status": t.get("status"),
-                    "report": {"md": "", "html": ""},
+                    "report": json.loads(t.get("report_json") or "{}"),
+                    "engine": t.get("engine", "legacy"),
+                    "shadow_review": t.get("shadow_review", "off"),
+                    "shadow_reviews": db.list_shadow_reviews(t["id"], limit=20),
+                    "effective_config": json.loads(t.get("effective_config_json") or "{}"),
+                    "budget_usage": db.get_mission_runtime(t["id"]).get("usage", {}),
+                    "stop_reason": db.get_mission_runtime(t["id"]).get("checkpoint", {}).get("stop_reason"),
+                    "report_status": t.get("report_status", "pending"),
                     "last_error": "",
                     "target": t.get("target"),
                     "task_id": t["id"],
@@ -1046,6 +1240,8 @@ class MissionManager:
         worker = self._get(task_id)
         if worker:
             return worker.ui_log_path
+        if task_id:
+            return str(PROJECT_ROOT / "logs" / f"ui_{int(task_id)}.log")
         # 兼容旧路径（无 worker 时回退全局）
         return UI_LOG_FILE_PATH
 
@@ -1078,6 +1274,8 @@ def _auto_title_worker(task_id, target, requirement):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.verify_schema()
+    from tool_catalog import start_discovery
+    start_discovery()
     # 方案D: 注入主事件循环，供工作线程跨线程投递 WS 广播
     logbus.attach_loop(asyncio.get_running_loop())
     # 清理历史误判资产（幂等）：假域名、噪音 URL 等
@@ -1090,7 +1288,7 @@ async def lifespan(app: FastAPI):
         yield
 
 
-app = FastAPI(title="AutoPT", version="2.0", lifespan=lifespan)
+app = FastAPI(title="AutoPT", version="2.1.5", lifespan=lifespan)
 
 # 外部调用 API（/api/v1/*，API Key 鉴权，见 external_api.py）
 import external_api
@@ -1191,22 +1389,26 @@ def _bearer_token(request: Request) -> str:
 
 # ---------- 请求体模型 ----------
 class MissionStartReq(BaseModel):
-    target: str
-    max_rounds: int = 50        # 对话式循环安全上限（用户可设置，防死循环兜底）
+    target: str = ''
+    targets: list[str] | None = None
+    start_mode: Literal['language', 'targets'] | None = None
+    max_rounds: int = 50        # 0 = autonomous completion; positive = unit allowance.
     project_id: int | None = None
     task_title: str = ""
     resume_task_id: int | None = None
     scene_id: int | None = None
     requirement: str = ""       # 启动时注入的用户需求（续跑/新任务通用）
     debate_limit: int = 3       # 指挥官/副官谏言回炉重试上限（用户可设置）
-    engine: str = "legacy"      # legacy / continuous；迁移期默认 legacy
-    shadow_review: str = "off"   # off / async；异步审查迁移期默认关闭
+    engine: Literal["legacy", "continuous"] | None = None
+    shadow_review: Literal["off", "async"] | None = None
+    budgets: dict | None = None
 
 
 class TaskInputReq(BaseModel):
     """统一用户输入：运行中=插话；已停止=继续（恢复+追加需求）。"""
     content: str = ""
     rounds: int | None = None   # 继续时可选指定轮次（安全上限），None=用任务原上限
+    budgets: dict | None = None
 
 
 class InterruptReq(BaseModel):
@@ -1296,7 +1498,7 @@ class ConsultAskReq(BaseModel):
 # ---------- 健康检查 / 概览 ----------
 @app.get("/api/health")
 def health():
-    return {"ok": True, "app": "AutoPT", "version": "2.0"}
+    return {"ok": True, "app": "AutoPT", "version": "2.1.5"}
 
 
 # ---------- 鉴权 ----------
@@ -1367,11 +1569,7 @@ def overview():
     tasks = db.list_tasks()
     projects = db.list_projects()
     assets_total = sum(len(db.list_assets(p["id"])) for p in projects)
-    reports_dir = PROJECT_ROOT / "reports"
-    report_count = 0
-    if reports_dir.exists():
-        report_count = len([f for f in reports_dir.iterdir()
-                            if f.is_file() and f.suffix.lower() in (".md", ".html")])
+    report_count = len(list_reports())
     return {
         "task_count": len(tasks),
         "project_count": len(projects),
@@ -1396,6 +1594,9 @@ def mission_start(req: MissionStartReq):
             debate_limit=req.debate_limit,
             engine=req.engine,
             shadow_review=req.shadow_review,
+            budgets=req.budgets,
+            start_mode=req.start_mode,
+            targets=req.targets,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1430,11 +1631,30 @@ def task_input(task_id: int, req: TaskInputReq):
 
     worker = mission_manager._get(task_id)
     if worker and worker.running:
-        # 运行中 → 插话：持久化需求 + mission.log 标记（strategist 每轮读 DB 可见）
+        if worker.main_state == 'REPORTING':
+            raise HTTPException(status_code=409, detail='任务正在生成报告，请完成后继续发送指令')
+        # MAIN reads appended requirements at the next model-call checkpoint.
+        from mission_scope import interpret_instruction, needs_scope_interpretation
+        current_contract = json.loads(t.get('task_contract_json') or '{}')
+        scope_intent = None
+        if t.get('engine') == 'continuous' and needs_scope_interpretation(content):
+            try:
+                intent = interpret_instruction(content, current_contract)
+                if intent['changes_scope']:
+                    scope_intent = intent
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
-            db.append_task_requirement(task_id, f"【用户插话】{content}")
-        except Exception:
-            pass
+            updated_contract = db.apply_task_instruction(task_id, f'【用户插话】{content}', scope_intent)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if scope_intent is not None:
+            db.append_mission_event(task_id, 'observation', actor='user', payload={'type': 'scope_updated',
+                'scope_revision': updated_contract['scope_revision'], 'targets': updated_contract['targets'],
+                'scope_roots': updated_contract['scope_roots'], 'excluded_hosts': updated_contract['excluded_hosts']}, summary='用户指令更新任务范围')
+            worker._write_log('[USER] 任务范围已更新，主线将在下一检查点使用新范围')
+            worker._notify()
+        worker._write_log("[USER] 已接收人工插话，等待主线读取")
         try:
             with file_write_lock:
                 os.makedirs(os.path.dirname(worker.core_log_path) or ".", exist_ok=True)
@@ -1442,19 +1662,19 @@ def task_input(task_id: int, req: TaskInputReq):
                     f.write(f"\n[USER INTERRUPT] 用户插话: {content}\n")
         except Exception:
             pass
-        return {"ok": True, "mode": "interrupt", "task_id": task_id}
+        return {"ok": True, "mode": "interrupt", "task_id": task_id, 'scope_updated': scope_intent is not None}
 
     # 已停止/无运行 worker → 继续：以原任务为基底续跑，携带需求
     target = (t.get("target") or "").strip()
     if not target:
         raise HTTPException(status_code=400, detail="原任务无目标，无法继续")
-    max_rounds = int(req.rounds or t.get("max_rounds") or 50)
+    max_rounds = int(req.rounds if req.rounds is not None else t.get("max_rounds", 50))
     try:
         debate_limit = int(t.get("debate_limit") or 3)
     except Exception:
         debate_limit = 3
     now_ts = datetime.now().strftime("%H:%M:%S")
-    result = mission_manager.start(
+    result = mission_start(MissionStartReq(
         target=target,
         max_rounds=max_rounds,
         project_id=t.get("project_id"),
@@ -1462,7 +1682,10 @@ def task_input(task_id: int, req: TaskInputReq):
         resume_task_id=task_id,
         requirement=content,
         debate_limit=debate_limit,
-    )
+        engine=t.get("engine", "legacy"),
+        shadow_review=t.get("shadow_review", "off"),
+        budgets=req.budgets,
+    ))
     return {"ok": True, "mode": "continue", "task": result}
 
 
@@ -1697,45 +1920,14 @@ def resume_task(task_id: int, req: ResumeReq):
 # ---------- 报告中心 ----------
 @app.get("/api/reports")
 def list_reports():
-    reports_dir = PROJECT_ROOT / "reports"
-    if not reports_dir.exists():
-        return []
-    files = sorted(
-        [f for f in reports_dir.iterdir() if f.is_file() and f.suffix.lower() in (".md", ".html")],
-        key=lambda f: f.stat().st_mtime, reverse=True,
-    )
-    groups: dict[str, list] = {}
-    for f in files:
-        stem = f.stem
-        parts = stem.split("_")
-        group_key = "_".join(parts[:3]) if len(parts) >= 3 else stem
-        groups.setdefault(group_key, []).append(f)
-
-    out = []
-    for gkey, gfiles in groups.items():
-        mtime = datetime.fromtimestamp(gfiles[0].stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-        parts = gkey.split("_")
-        target = "_".join(parts[3:]) if len(parts) > 3 else ""
-        md_file = next((f for f in gfiles if f.suffix == ".md"), None)
-        html_file = next((f for f in gfiles if f.suffix == ".html"), None)
-        out.append({
-            "group": gkey,
-            "target": target,
-            "time": mtime,
-            "files": [
-                {"name": f.name, "type": f.suffix.lstrip("."), "size": f.stat().st_size}
-                for f in gfiles
-            ],
-            "md": md_file.name if md_file else None,
-            "html": html_file.name if html_file else None,
-        })
-    return out
+    from report_store import list_report_groups
+    return list_report_groups(Path(config.REPORTS_DIR))
 
 
 @app.delete("/api/reports")
 def delete_reports(req: ReportsDeleteReq):
     """按文件名删除报告（同一任务组的 md/html 一起删）。"""
-    reports_dir = PROJECT_ROOT / "reports"
+    reports_dir = Path(config.REPORTS_DIR)
     deleted = []
     for name in req.names:
         # 防路径穿越
@@ -1746,6 +1938,8 @@ def delete_reports(req: ReportsDeleteReq):
             if p.exists() and p.is_file():
                 os.remove(p)
                 deleted.append(name)
+                if p.suffix.lower() in {".md", ".html"}:
+                    p.with_suffix(".json").unlink(missing_ok=True)
         except Exception:
             pass
     return {"deleted": deleted}
@@ -1757,7 +1951,7 @@ def get_report_file(name: str, download: int = 0):
     download=0 时 Content-Disposition: inline（iframe 预览用），1 时 attachment（下载用）。"""
     if "/" in name or "\\" in name or ".." in name:
         raise HTTPException(status_code=400, detail="非法文件名")
-    p = PROJECT_ROOT / "reports" / name
+    p = Path(config.REPORTS_DIR) / name
     if not p.exists() or not p.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
     media_type = "text/html; charset=utf-8" if p.suffix.lower() == ".html" else "text/markdown; charset=utf-8"
@@ -1774,6 +1968,12 @@ def _md_to_text(md: str) -> str:
     lines = []
     for line in md.splitlines():
         s = line.rstrip()
+        if s.startswith('<details class="request-group">'):
+            import html
+            summary = re.search(r"<summary>(.*?)</summary>", s)
+            if summary:
+                lines.append(html.unescape(summary.group(1)) + "（详细地址请展开 HTML 报告查看）")
+                continue
         s = re.sub(r"^#{1,6}\s+", "", s)   # 标题
         s = re.sub(r"^>\s?", "", s)        # 引用
         if re.match(r"^\s*\|", s):         # 表格 → 制表符分隔
@@ -1809,7 +2009,7 @@ def export_report(name: str, format: str = "txt"):
     """
     if "/" in name or "\\" in name or ".." in name:
         raise HTTPException(status_code=400, detail="非法文件名")
-    p = PROJECT_ROOT / "reports" / name
+    p = Path(config.REPORTS_DIR) / name
     if not p.exists() or not p.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
 
@@ -2056,22 +2256,16 @@ def report_assistant(req: ReportAssistantReq):
     scene_desc = scene.get("description", "") if scene else ""
     scene_prompt = scene.get("prompt", "") if scene else ""
 
-    context = _build_task_context(req.task_id)
-    import agents as _agents
-    report_md = _agents.generate_special_report(
-        context, scene_name, scene_desc, scene_prompt, req.extra_notes or ""
-    )
-    if not report_md:
-        raise HTTPException(status_code=502, detail="报告生成失败（LLM 无返回或出错）")
-
     # 写入 reports 目录（带场景标记）
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", scene_name)[:20] or "general"
     safe_target = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(t.get("target") or ""))[:40] or "target"
-    reports_dir = PROJECT_ROOT / "reports"
-    reports_dir.mkdir(exist_ok=True)
+    reports_dir = Path(config.REPORTS_DIR)
+    reports_dir.mkdir(parents=True, exist_ok=True)
     md_path = reports_dir / f"special_{safe}_{ts}_{safe_target}.md"
-    md_path.write_text(report_md, encoding="utf-8")
+    from mission_report import generate_report
+    generate_report(req.task_id, str(md_path), str(md_path.with_suffix(".html")),
+                    {"scene": scene_name, "notes": req.extra_notes or "无"})
     return {"ok": True, "path": str(md_path), "name": md_path.name, "scene": scene_name}
 
 
@@ -2117,7 +2311,41 @@ def save_env(req: EnvSaveReq):
             saved.append(key)
         except Exception:
             pass
-    return {"ok": True, "saved": saved}
+    discovery = None
+    if "TOOLS_ROOT_DIR" in saved:
+        from tool_catalog import start_discovery
+        discovery = start_discovery(str(req.updates["TOOLS_ROOT_DIR"]))
+    return {"ok": True, "saved": saved, "discovery": discovery}
+
+
+@app.get("/api/tools/catalog")
+def get_tool_catalog():
+    from tool_catalog import catalog_index, discovery_status
+    return {"tools": catalog_index(), "discovery": discovery_status()}
+
+
+@app.post("/api/tools/discover")
+def discover_tools():
+    from tool_catalog import start_discovery
+    return start_discovery(refresh=True)
+
+
+@app.get("/api/tools/catalog/{tool_id}")
+def get_tool_profile(tool_id: str):
+    from tool_catalog import get_profile
+    try:
+        return get_profile(tool_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.get("/api/tasks/{task_id}/evidence/{event_id}")
+def get_task_evidence(task_id: int, event_id: str):
+    event = db.get_mission_event(task_id, event_id)
+    if not event:
+        raise HTTPException(status_code=404, detail="任务证据不存在")
+    from finding_policy import event_body
+    return {"event": event, "preview": event_body(task_id, event)[:20000]}
 
 
 # ---------- Agent 管理 ----------
@@ -2522,7 +2750,7 @@ def spa(full_path: str):
     if DIST_DIR.exists():
         candidate = (DIST_DIR / full_path).resolve()
         # 仅允许 dist 目录内的真实文件
-        if full_path and candidate.is_file() and str(candidate).startswith(str(DIST_DIR.resolve())):
+        if full_path and candidate.is_file() and candidate.is_relative_to(DIST_DIR.resolve()):
             # 带内容哈希的构建资产可长缓存（文件名变化即内容变化）
             headers = {}
             if full_path.startswith("assets/"):
@@ -2543,4 +2771,4 @@ if __name__ == "__main__":
     print("  http://localhost:8080")
     print("=" * 60)
     # AUTOPT_HOST: 默认仅本机；Docker 容器部署时设为 0.0.0.0（见 docker/docker-entrypoint.sh）
-    uvicorn.run(app, host=os.environ.get("AUTOPT_HOST", "127.0.0.1"), port=8080, log_level="info")
+    uvicorn.run(app, host=os.environ.get("AUTOPT_HOST", "127.0.0.1"), port=int(os.environ.get("AUTOPT_PORT", "8080")), log_level="info")

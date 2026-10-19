@@ -30,6 +30,11 @@ def log(msg: str, color: str = ""):
 
 def find_python() -> Path | None:
     """查找 venv 中的 Python 解释器（跨平台路径）。"""
+    bundled = ROOT / "runtime" / ("python.exe" if os.name == "nt" else "bin/python")
+    if bundled.is_file():
+        os.environ["AUTOPT_BUNDLED_RUNTIME"] = "1"
+        os.environ["AUTOPT_SKIP_VENV"] = "1"
+        return bundled
     if os.name == "nt":
         p = ROOT / "venv" / "Scripts" / "python.exe"
     else:
@@ -64,7 +69,7 @@ def main():
 
     log(f"[OK] 使用虚拟环境 Python: {py}", GREEN)
     log(f"[OK] 启动 AutoPT 服务...")
-    log("[INFO] 启动后访问: http://127.0.0.1:8000")
+    log("[INFO] 启动后访问: http://127.0.0.1:8080")
     log("[INFO] 按 Ctrl+C 停止\n")
 
     # 直接调用 venv python 启动（避免激活脚本的跨平台差异）

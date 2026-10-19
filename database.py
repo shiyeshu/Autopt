@@ -15,13 +15,16 @@ DB_PATH = Path(os.environ.get("AUTOPT_DB_PATH") or DATA_DIR / "autopt.db").resol
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 _lock = threading.Lock()
+RUNTIME_COUNTERS = ("actions", "tool_calls", "tokens", "model_calls", "target_requests",
+                    "target_actions", "preparation_calls", "repair_calls", "test_units", "report_runs", "network_tool_actions", "unmetered_model_calls")
 
 # Columns that must exist after all migrations.  This is also used by the
 # deployment smoke check so a partially upgraded SQLite file fails visibly.
 REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
     "projects": ("id", "name", "description", "created_at", "updated_at"),
     "tasks": ("id", "project_id", "title", "target", "status", "max_rounds",
-              "current_round", "requirements", "debate_limit", "created_at", "updated_at"),
+              "current_round", "requirements", "debate_limit", "created_at", "updated_at",
+              "engine", "shadow_review", "effective_config_json", "task_contract_json", "report_status", "report_json"),
     "messages": ("id", "task_id", "role", "agent_name", "content", "round", "created_at"),
     "assets": ("id", "project_id", "task_id", "asset_type", "value", "detail", "source", "created_at", "updated_at"),
     "settings": ("key", "value", "updated_at"),
@@ -35,7 +38,7 @@ REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
     "shadow_reviews": ("id", "task_id", "review_id", "from_cursor", "to_cursor", "trigger_json", "status", "output_json", "shadow_tokens", "created_at", "completed_at"),
     "decision_locks": ("id", "task_id", "lock_id", "action_id", "requested_by", "reason_json", "status", "resolution_event_id", "expires_at", "created_at", "updated_at"),
     "mission_actions": ("id", "task_id", "action_id", "hypothesis_id", "kind", "intent", "payload_json", "status", "expected_json", "fingerprint", "retry_of", "created_at", "completed_at"),
-    "mission_runtime": ("task_id", "config_json", "checkpoint_json", "actions", "tool_calls", "tokens", "model_calls", "updated_at"),
+    "mission_runtime": ("task_id", "config_json", "checkpoint_json", *RUNTIME_COUNTERS, "updated_at"),
     "mission_hypotheses": ("id", "task_id", "hypothesis_id", "claim", "status", "version", "evidence_json", "reason", "updated_at"),
     "mission_findings": ("id", "task_id", "finding_id", "title", "status", "severity", "evidence_json", "verification_json", "report_refs", "updated_at"),
 }
@@ -342,6 +345,18 @@ def init_db():
             conn.execute(
                 "ALTER TABLE tasks ADD COLUMN debate_limit INTEGER DEFAULT 3"
             )
+        # Preserve old task semantics; new tasks explicitly select continuous.
+        for column, default in {
+            "engine": "legacy", "shadow_review": "off",
+            "effective_config_json": "{}", "task_contract_json": "{}",
+            "report_status": "pending", "report_json": "{}",
+        }.items():
+            if column not in tcols:
+                conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+        runtime_cols = {r["name"] for r in conn.execute("PRAGMA table_info(mission_runtime)")}
+        for counter in RUNTIME_COUNTERS:
+            if counter not in runtime_cols:
+                conn.execute(f"ALTER TABLE mission_runtime ADD COLUMN {counter} INTEGER NOT NULL DEFAULT 0")
 
 
 def schema_gaps(db_path: str | os.PathLike | None = None) -> dict[str, list[str]]:
@@ -469,7 +484,8 @@ def get_task(task_id: int) -> Optional[dict]:
 
 
 def update_task(task_id: int, **fields):
-    allowed = {"title", "target", "status", "max_rounds", "current_round", "debate_limit"}
+    allowed = {"title", "target", "status", "max_rounds", "current_round", "debate_limit",
+               "engine", "shadow_review", "effective_config_json", "task_contract_json", "report_status", "report_json"}
     sets = [f"{k}=?" for k in fields if k in allowed]
     if not sets:
         return
@@ -494,6 +510,22 @@ def append_task_requirement(task_id: int, text: str):
             "UPDATE tasks SET requirements=?, updated_at=? WHERE id=?",
             (new, _now(), task_id),
         )
+
+
+def apply_task_instruction(task_id: int, text: str, scope_intent: dict | None = None) -> dict:
+    """Persist the user's scope amendment and instruction in one transaction."""
+    with _lock, _conn() as conn:
+        row = conn.execute('SELECT requirements,task_contract_json FROM tasks WHERE id=?', (task_id,)).fetchone()
+        if not row:
+            raise ValueError('任务不存在')
+        contract = json.loads(row['task_contract_json'] or '{}')
+        if scope_intent is not None:
+            from mission_scope import merge_scope
+            contract = merge_scope(contract, scope_intent)
+        requirements = '\n'.join(value for value in ((row['requirements'] or '').rstrip(), text.strip()) if value)
+        conn.execute('UPDATE tasks SET requirements=?,task_contract_json=?,updated_at=? WHERE id=?',
+                     (requirements, json.dumps(contract, ensure_ascii=False), _now(), task_id))
+        return contract
 
 
 def get_task_requirements(task_id: int) -> str:
@@ -548,12 +580,12 @@ def add_asset(project_id: int, asset_type: str, value: str, detail: str = "", so
     """添加资产，同类型同值去重。"""
     with _lock, _conn() as conn:
         exists = conn.execute(
-            "SELECT id FROM assets WHERE project_id=? AND asset_type=? AND value=?",
-            (project_id, asset_type, value),
+            "SELECT id FROM assets WHERE project_id=? AND task_id IS ? AND asset_type=? AND value=?",
+            (project_id, task_id, asset_type, value),
         ).fetchone()
         if exists:
             conn.execute(
-                "UPDATE assets SET updated_at=? WHERE id=?", (_now(), exists["id"])
+                "UPDATE assets SET updated_at=?, detail=?, source=? WHERE id=?", (_now(), detail, source, exists["id"])
             )
             return exists["id"]
         cur = conn.execute(
@@ -701,6 +733,11 @@ def batch_delete_scenes(scene_ids: list[int]) -> int:
 
 
 # ==================== 用户（鉴权） ====================
+def has_users() -> bool:
+    with _lock, _conn() as conn:
+        return conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
+
+
 def get_user(username: str) -> Optional[dict]:
     with _lock, _conn() as conn:
         r = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
@@ -927,6 +964,19 @@ def list_mission_events(task_id: int, after_cursor: int = 0,
     return out
 
 
+def all_mission_events(task_id: int, kinds: list[str] | None = None, through_cursor: int | None = None) -> list[dict]:
+    """Page through a fixed event snapshot, never silently drop events after 1000."""
+    end = mission_event_cursor(task_id) if through_cursor is None else int(through_cursor)
+    result, cursor = [], 0
+    while cursor < end:
+        batch = list_mission_events(task_id, after_cursor=cursor, limit=1000, kinds=kinds)
+        if not batch:
+            break
+        result.extend(event for event in batch if event["cursor"] <= end)
+        cursor = batch[-1]["cursor"]
+    return result
+
+
 def get_mission_event(task_id: int, event_id: str) -> dict | None:
     """按 event_id 获取单条事件，供按需读取原始工件的权限检查使用。"""
     with _lock, _conn() as conn:
@@ -958,7 +1008,7 @@ def mission_event_cursor(task_id: int) -> int:
 def upsert_tool_capability(tool_id: str, fingerprint: str, entrypoint: str,
                            profile: dict, status: str = "unknown",
                            source_event_ids: list[str] | None = None) -> dict:
-    now = _now()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
     profile_json = json.dumps(profile or {}, ensure_ascii=False, separators=(",", ":"))
     events_json = json.dumps(source_event_ids or [], ensure_ascii=False)
     with _lock, _conn() as conn:
@@ -1017,7 +1067,7 @@ def list_tool_capabilities(tool_id: str | None = None, status: str | None = None
         sql = "SELECT * FROM tool_capabilities"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY updated_at DESC"
+        sql += " ORDER BY updated_at DESC, rowid DESC"
         rows = conn.execute(sql, params).fetchall()
     return [_tool_capability_row(r) for r in rows]
 
@@ -1289,12 +1339,12 @@ def get_mission_runtime(task_id: int) -> dict:
     item = dict(row)
     item["config"] = json.loads(item.pop("config_json"))
     item["checkpoint"] = json.loads(item.pop("checkpoint_json"))
-    item["usage"] = {key: item.pop(key) for key in ("actions", "tool_calls", "tokens", "model_calls")}
+    item["usage"] = {key: item.pop(key) for key in RUNTIME_COUNTERS}
     return item
 
 
 def reserve_runtime_budget(task_id: int, key: str, amount: int = 1) -> bool:
-    if key not in {"actions", "tool_calls", "tokens", "model_calls"} or type(amount) is not int or amount < 0:
+    if key not in RUNTIME_COUNTERS or type(amount) is not int or amount < 0:
         raise ValueError("invalid budget reservation")
     with _lock, _conn() as conn:
         row = conn.execute("SELECT * FROM mission_runtime WHERE task_id=?", (int(task_id),)).fetchone()
@@ -1306,6 +1356,23 @@ def reserve_runtime_budget(task_id: int, key: str, amount: int = 1) -> bool:
         conn.execute(f"UPDATE mission_runtime SET {key}={key}+?,updated_at=? WHERE task_id=?",
                      (amount, _now(), int(task_id)))
         return True
+
+
+def configure_runtime_budget(task_id: int, budget: dict):
+    """An explicit resume grants a new allowance without resetting consumed usage."""
+    with _lock, _conn() as conn:
+        row = conn.execute("SELECT config_json FROM mission_runtime WHERE task_id=?", (int(task_id),)).fetchone()
+        if row:
+            config = json.loads(row["config_json"])
+            config["budget"] = budget
+            conn.execute("UPDATE mission_runtime SET config_json=?,updated_at=? WHERE task_id=?",
+                         (json.dumps(config), _now(), int(task_id)))
+
+
+def record_model_tokens(task_id: int, tokens: int):
+    with _lock, _conn() as conn:
+        conn.execute("UPDATE mission_runtime SET tokens=tokens+?,updated_at=? WHERE task_id=?",
+                     (max(0, int(tokens)), _now(), int(task_id)))
 
 
 def save_runtime_checkpoint(task_id: int, checkpoint: dict):
@@ -1444,6 +1511,14 @@ def list_hypotheses(task_id: int, statuses: list[str] | None = None) -> list[dic
 def upsert_finding(task_id: int, finding_id: str, title: str, status: str = "uncertain",
                    severity: str = "", evidence_ids: list[str] | None = None,
                    verification: dict | None = None, report_refs: list[str] | None = None) -> dict:
+    from finding_policy import evaluate, OBSERVATION_TITLES
+    status, severity, verification = evaluate(int(task_id), title, status, severity,
+                                               evidence_ids or [], verification or {})
+    kind = verification.get("kind")
+    if status == "informational" and kind in OBSERVATION_TITLES:
+        title = OBSERVATION_TITLES[kind]
+    elif status == "confirmed" and kind == "sensitive_file":
+        title = "敏感文件内容可被读取"
     now = _now()
     with _lock, _conn() as conn:
         conn.execute(

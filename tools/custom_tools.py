@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger("autopt.task.tools")
 # tools/custom_tools.py (LangGraph 版本, 安全加固)
 from langchain_core.tools import tool, StructuredTool
 from pydantic import BaseModel, Field
@@ -74,12 +76,12 @@ def execution_tool(cmd: str) -> str:
         _record("blocked", stderr=msg)
         return msg
 
-    print(f"[SYSTEM TOOL] Received command: {command}")
+    logger.debug(f"[SYSTEM TOOL] Received command: {command}")
 
     # --- P0-2: 黑名单加固（防绕过） ---
     safe, reason = check_command_safety(command)
     if not safe:
-        print(f"[SECURITY ALERT] Blocked command: {command} | reason: {reason}")
+        logger.debug(f"[SECURITY ALERT] Blocked command: {command} | reason: {reason}")
         msg = f"SECURITY ALERT: Command blocked due to security policy. ({reason})"
         _record("blocked", stderr=msg)
         return msg
@@ -251,7 +253,7 @@ def list_custom_tool(subdir: str = "") -> str:
     if subdir is None:
         subdir = ""
     clean_subdir = str(subdir).strip(" /\\\"\\'")
-    print(f"\n[SYSTEM TOOL] 🔍 请求列出目录: '{clean_subdir}'")
+    logger.debug(f"\n[SYSTEM TOOL] 🔍 请求列出目录: '{clean_subdir}'")
 
     base_path = toolspath
 
@@ -293,11 +295,11 @@ def list_custom_tool(subdir: str = "") -> str:
             target_path = Path(base_path).resolve()
     except ValueError as e:
         msg = f"SYSTEM ERROR: {str(e)}"
-        print(f"[SYSTEM TOOL] ❌ {msg}")
+        logger.debug(f"[SYSTEM TOOL] ❌ {msg}")
         return msg
 
     target_path = str(target_path)
-    print(f"[SYSTEM TOOL] 📂 尝试访问绝对路径: {target_path}")
+    logger.debug(f"[SYSTEM TOOL] 📂 尝试访问绝对路径: {target_path}")
 
     # P1-1: 60s 缓存命中直接返回（仅缓存成功的目录列表）
     _cache_key = target_path.lower()
@@ -309,18 +311,18 @@ def list_custom_tool(subdir: str = "") -> str:
 
     if not os.path.exists(target_path):
         msg = f"SYSTEM ERROR: 目录不存在: {target_path}"
-        print(f"[SYSTEM TOOL] ❌ {msg}")
+        logger.debug(f"[SYSTEM TOOL] ❌ {msg}")
         return msg
 
     if not os.path.isdir(target_path):
         msg = f"SYSTEM ERROR: 这是一个文件，不是目录: {target_path}"
-        print(f"[SYSTEM TOOL] ❌ {msg}")
+        logger.debug(f"[SYSTEM TOOL] ❌ {msg}")
         return msg
 
     try:
         items = os.listdir(target_path)
         if not items:
-            print(f"[SYSTEM TOOL] ⚠️ 目录是空的")
+            logger.debug(f"[SYSTEM TOOL] ⚠️ 目录是空的")
             return f"SYSTEM NOTICE: 目录 '{target_path}' 存在，但是里面是空的。"
 
         # bug2修复: 知名工具用途标注，帮助 AI 识别工具能力
@@ -361,7 +363,7 @@ def list_custom_tool(subdir: str = "") -> str:
                 result_lines.append(f"[FILE] {full_path}{hint}")
 
         output = "\n".join(result_lines)
-        print(f"[SYSTEM TOOL] ✅ 成功列出文件。")
+        logger.debug(f"[SYSTEM TOOL] ✅ 成功列出文件。")
         with _LIST_CACHE_LOCK:
             if len(_LIST_CACHE) > 512:  # 防膨胀：简单清空（全量重建成本低）
                 _LIST_CACHE.clear()
@@ -370,5 +372,5 @@ def list_custom_tool(subdir: str = "") -> str:
 
     except Exception as e:
         err = f"SYSTEM ERROR: 读取目录失败: {str(e)}"
-        print(f"[SYSTEM TOOL] ❌ {err}")
+        logger.debug(f"[SYSTEM TOOL] ❌ {err}")
         return err

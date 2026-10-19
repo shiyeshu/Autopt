@@ -42,7 +42,7 @@
             <div class="task-meta">
               <el-tag :type="statusTag(t.status)" size="small" effect="light">{{ statusText(t.status) }}</el-tag>
               <span class="mono task-target">{{ t.target }}</span>
-              <span class="task-round">R{{ t.current_round || 0 }}/{{ t.max_rounds || 0 }}</span>
+              <span class="task-round">{{ t.current_round || 0 }}/{{ t.max_rounds || '不限制' }}</span>
             </div>
           </div>
           <div v-if="!taskLoading && matchedTotal > 0" class="task-hint">

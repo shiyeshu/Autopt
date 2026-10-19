@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="820" viewBox="0 0 1400 820" role="img" aria-labelledby="title desc">
+  <title id="title">AutoPT architecture</title>
+  <desc id="desc">Clients call FastAPI. MissionManager runs the continuous MAIN loop, which uses the execution gateway, tool catalog and evidence store. Shadow review is asynchronous. Reports and runtime data are persisted locally.</desc>
+  <style>
+    .bg{fill:#f7f9fc}.title{font:700 30px Inter,Segoe UI,Arial,sans-serif;fill:#122033}.sub{font:400 14px Inter,Segoe UI,Arial,sans-serif;fill:#5a6b80}
+    .box{fill:#ffffff;stroke:#cbd6e4;stroke-width:1.5;rx:12}.client{fill:#eef6ff;stroke:#8bb8ea}.gateway{fill:#eaf2ff;stroke:#6f9fe0}
+    .core{fill:#f3fbf7;stroke:#78c39d}.shadow{fill:#fff8ea;stroke:#e2b45d}.legacy{fill:#f6f7fb;stroke:#b9c0cf}
+    .exec{fill:#fdf3f7;stroke:#d79ab3}.data{fill:#f4f7f9;stroke:#9fb0c0}
+    .h{font:600 16px Inter,Segoe UI,Arial,sans-serif;fill:#18283b}.t{font:400 12.5px Inter,Segoe UI,Arial,sans-serif;fill:#42546a}
+    .mono{font:500 11.5px Consolas,monospace;fill:#4a5d72}.tag{font:700 10.5px Inter,Segoe UI,Arial,sans-serif;letter-spacing:.08em;fill:#4f6175}
+    .arrow{stroke:#6c8199;stroke-width:1.6;fill:none;marker-end:url(#a)}.dash{stroke:#a47b35;stroke-width:1.5;stroke-dasharray:6 5;fill:none;marker-end:url(#b)}
+    .label{font:600 11px Inter,Segoe UI,Arial,sans-serif;fill:#66788c}
+  </style>
+  <defs>
+    <marker id="a" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#6c8199"/></marker>
+    <marker id="b" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#a47b35"/></marker>
+  </defs>
+  <rect class="bg" width="1400" height="820"/>
+  <text class="title" x="40" y="50">AutoPT runtime architecture</text>
+  <text class="sub" x="40" y="76">Mission contract → MAIN loop → scoped execution → append-only evidence → deterministic report. SHADOW is read-only and asynchronous.</text>
+
+  <text class="tag" x="40" y="108">INTERFACES</text>
+  <rect class="box client" x="40" y="120" width="300" height="70"/><text class="h" x="60" y="148">Web UI · Vue 3</text><text class="t" x="60" y="171">Mission control, live log, assets, reports</text>
+  <rect class="box client" x="370" y="120" width="300" height="70"/><text class="h" x="390" y="148">REST v1</text><text class="t" x="390" y="171">CI/CD, automation, API-key scopes</text>
+  <rect class="box client" x="700" y="120" width="300" height="70"/><text class="h" x="720" y="148">MCP server</text><text class="t" x="720" y="171">stdio / streamable HTTP, 8 tools</text>
+  <rect class="box client" x="1030" y="120" width="300" height="70"/><text class="h" x="1050" y="148">CLI / regression runners</text><text class="t" x="1050" y="171">install, migration checks, fixtures</text>
+
+  <rect class="box gateway" x="40" y="220" width="1290" height="76"/>
+  <text class="h" x="60" y="248">FastAPI gateway · server.py</text>
+  <text class="t" x="60" y="272">session auth · API-key auth · rate limit / IP allow-list · SQLite settings · WebSocket / SSE log bus · SPA hosting</text>
+  <path class="arrow" d="M190,190 L190,220"/><path class="arrow" d="M520,190 L520,220"/><path class="arrow" d="M850,190 L850,220"/><path class="arrow" d="M1180,190 L1180,220"/>
+
+  <text class="tag" x="40" y="334">ORCHESTRATION</text>
+  <rect class="box" x="40" y="346" width="280" height="170"/>
+  <text class="h" x="60" y="374">MissionManager</text>
+  <text class="t" x="60" y="398">one worker per task</text>
+  <text class="t" x="60" y="420">isolated log / workspace</text>
+  <text class="t" x="60" y="442">stop · resume · user input</text>
+  <text class="t" x="60" y="464">multi-task concurrency</text>
+  <text class="mono" x="60" y="492">status + budget snapshots</text>
+
+  <rect class="box core" x="350" y="346" width="420" height="170"/>
+  <text class="h" x="370" y="374">ContinuousRuntime · MAIN</text>
+  <text class="t" x="370" y="398">contract → observe → hypothesize → act → verify</text>
+  <rect x="370" y="414" width="178" height="52" rx="8" fill="#ffffff" stroke="#a9d8bf"/>
+  <text class="mono" x="382" y="436">scope + budgets</text><text class="mono" x="382" y="453">test units</text>
+  <rect x="562" y="414" width="188" height="52" rx="8" fill="#ffffff" stroke="#a9d8bf"/>
+  <text class="mono" x="574" y="436">tool plan / schema</text><text class="mono" x="574" y="453">evidence commit</text>
+  <text class="t" x="370" y="489">context compaction · artifact analysis · complete_unit</text>
+
+  <rect class="box shadow" x="800" y="346" width="220" height="170"/>
+  <text class="h" x="820" y="374">SHADOW review</text>
+  <text class="t" x="820" y="398">async, read-only</text>
+  <text class="t" x="820" y="420">event cursor</text>
+  <text class="t" x="820" y="442">suggestions / stale</text>
+  <text class="t" x="820" y="464">never executes tools</text>
+  <text class="mono" x="820" y="492">does not block MAIN</text>
+
+  <rect class="box legacy" x="1050" y="346" width="280" height="170"/>
+  <text class="h" x="1070" y="374">Legacy graph</text>
+  <text class="t" x="1070" y="398">explicit compatibility mode only</text>
+  <text class="t" x="1070" y="420">strategist → deputy → operator</text>
+  <text class="t" x="1070" y="442">→ auditor → inspector</text>
+  <text class="mono" x="1070" y="472">engine = legacy</text>
+
+  <path class="arrow" d="M350,300 L180,300 L180,346"/>
+  <path class="arrow" d="M520,300 L520,346"/>
+  <path class="arrow" d="M760,430 L800,430"/>
+  <path class="dash" d="M1190,296 L1190,346"/><text class="label" x="1025" y="326">explicit engine=legacy</text>
+
+  <text class="tag" x="40" y="554">EXECUTION &amp; OUTPUT</text>
+  <rect class="box exec" x="40" y="566" width="280" height="80"/><text class="h" x="60" y="594">ExecutionGateway</text><text class="t" x="60" y="618">structured argv · no shell interpolation</text>
+  <rect class="box exec" x="350" y="566" width="220" height="80"/><text class="h" x="370" y="594">Built-in HTTP / DNS</text><text class="t" x="370" y="618">target requests are metered</text>
+  <rect class="box exec" x="600" y="566" width="250" height="80"/><text class="h" x="620" y="594">Tool catalog</text><text class="t" x="620" y="618">version · help · typed schema</text>
+  <rect class="box exec" x="880" y="566" width="240" height="80"/><text class="h" x="900" y="594">Process / script runner</text><text class="t" x="900" y="618">timeouts · output artifacts</text>
+  <rect class="box exec" x="1150" y="566" width="180" height="80"/><text class="h" x="1170" y="594">Report builder</text><text class="t" x="1170" y="618">MD · HTML · JSON</text>
+
+  <path class="arrow" d="M180,516 L180,566"/><path class="arrow" d="M460,516 L460,566"/><path class="arrow" d="M700,516 L700,566"/><path class="arrow" d="M980,516 L980,566"/><path class="arrow" d="M1240,516 L1240,566"/>
+
+  <text class="tag" x="40" y="690">PERSISTENCE</text>
+  <rect class="box data" x="40" y="702" width="250" height="76"/><text class="h" x="60" y="729">SQLite</text><text class="t" x="60" y="752">tasks · config · keys · settings</text>
+  <rect class="box data" x="320" y="702" width="250" height="76"/><text class="h" x="340" y="729">Event / evidence store</text><text class="t" x="340" y="752">append-only · IDs · provenance</text>
+  <rect class="box data" x="600" y="702" width="230" height="76"/><text class="h" x="620" y="729">Task workspace</text><text class="t" x="620" y="752">artifacts · stdout / stderr</text>
+  <rect class="box data" x="860" y="702" width="230" height="76"/><text class="h" x="880" y="729">Reports / logs</text><text class="t" x="880" y="752">per-task isolation</text>
+  <rect class="box data" x="1120" y="702" width="210" height="76"/><text class="h" x="1140" y="729">API-key audit</text><text class="t" x="1140" y="752">scopes · calls · rate limits</text>
+
+  <path class="arrow" d="M180,646 L160,702"/><path class="arrow" d="M460,646 L430,702"/><path class="arrow" d="M700,646 L715,702"/><path class="arrow" d="M980,646 L975,702"/><path class="arrow" d="M1240,646 L1210,702"/>
+</svg>

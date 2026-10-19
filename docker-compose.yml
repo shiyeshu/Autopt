@@ -1,7 +1,7 @@
 # AutoPT Docker Compose 部署
 # 用法：
 #   docker compose up -d --build
-# 访问：http://127.0.0.1:8080  （默认账号 admin / admin123，可用 AUTH_PASSWORD 覆盖）
+# 访问：http://127.0.0.1:8080  （账号 admin；密码取 AUTH_PASSWORD，留空则首次启动随机生成）
 # 详细说明：docs/docker.md
 services:
   autopt:
@@ -37,7 +37,7 @@ services:
       HTML_REPORTER_API_KEY: ${HTML_REPORTER_API_KEY:-}
       HTML_REPORTER_BASE_URL: ${HTML_REPORTER_BASE_URL:-}
       HTML_REPORTER_MODEL: ${HTML_REPORTER_MODEL:-}
-      # ---- 可选：Web 登录密码（默认 admin123）----
+      # ---- 可选：Web 登录密码（留空则首次启动随机生成）----
       AUTH_PASSWORD: ${AUTH_PASSWORD:-}
       # ---- 可选：RAG Embedding ----
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}

@@ -87,10 +87,11 @@ export const missionApi = {
     return api.get('/missions', { silent: true })
   },
   // 统一用户输入：运行中=插话；已停止=继续（恢复+追加需求）
-  taskInput(taskId, content, rounds) {
+  taskInput(taskId, content, rounds, budgets) {
     return api.post(`/tasks/${taskId}/input`, {
       content,
-      ...(rounds ? { rounds } : {}),
+      ...(rounds != null ? { rounds } : {}),
+      ...(budgets ? { budgets } : {}),
     })
   },
   interrupt(text, taskId) {
@@ -220,6 +221,9 @@ export const sceneApi = {
 
 // ==================== 设置 ====================
 export const settingsApi = {
+  evidence(taskId, eventId) { return api.get(`/tasks/${taskId}/evidence/${encodeURIComponent(eventId)}`) },
+  catalog() { return api.get('/tools/catalog') },
+  discover() { return api.post('/tools/discover') },
   env() {
     return api.get('/settings/env')
   },

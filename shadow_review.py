@@ -21,7 +21,7 @@ class ReviewPolicy:
     min_interval_seconds: float = 60.0
     repeat_threshold: int = 2
     max_staleness_events: int = 10
-    max_shadow_tokens: int = 30000
+    max_shadow_tokens: int | None = None
 
 
 def _action_fingerprint(event: dict) -> str:
@@ -33,6 +33,8 @@ def _action_fingerprint(event: dict) -> str:
         "tool": payload.get("tool_id") or payload.get("tool_name"),
         "command": payload.get("command", ""),
         "args": payload.get("args", {}),
+        "url": payload.get("url", ""),
+        "method": payload.get("method", ""),
     }
     raw = json.dumps(stable, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -66,7 +68,7 @@ def trigger_reasons(events: list[dict], last_review_at: float | None = None,
 def schedule_if_needed(task_id: int, policy: ReviewPolicy = ReviewPolicy(),
                        force: bool = False) -> dict | None:
     """为新事件创建一个 queued review；同一任务只允许一个 queued/running 批次。"""
-    if db.shadow_token_usage(task_id) >= policy.max_shadow_tokens:
+    if policy.max_shadow_tokens is not None and db.shadow_token_usage(task_id) >= policy.max_shadow_tokens:
         return None
     reviews = db.list_shadow_reviews(task_id, statuses=["queued", "running"], limit=1)
     if reviews:
@@ -137,6 +139,8 @@ def covered_item(item: dict, covered_fingerprints: set[str]) -> bool:
 def apply_shadow_suggestions(task_id: int, review_id: str, items: list[dict]) -> list[dict]:
     """Apply only narrowly valid block requests; other suggestions remain advisory."""
     applied: list[dict] = []
+    task = db.get_task(task_id) or {}
+    advisory_only = task.get("engine") == "continuous"
     review = db.get_shadow_review(review_id)
     valid_review = bool(review and review["task_id"] == task_id and review["status"] in {"queued", "running", "completed"})
     if valid_review:
@@ -157,7 +161,7 @@ def apply_shadow_suggestions(task_id: int, review_id: str, items: list[dict]) ->
             )
         else:
             item["stale_hypothesis"] = False
-        if (valid_review and not item.get("covered") and item.get("requested_block") is True and item.get("impact") == "high"
+        if (not advisory_only and valid_review and not item.get("covered") and item.get("requested_block") is True and item.get("impact") == "high"
                 and not item["stale_hypothesis"]
                 and isinstance(item.get("evidence_ids"), list)):
             for action_id in item.get("affected_action_ids") or []:
@@ -186,17 +190,24 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
     events = review.get("events") or db.list_mission_events(
         int(review["task_id"]), after_cursor=int(review.get("from_cursor") or 0), limit=1000,
     )
+    from task_logging import get_ui_path, get_core_path, get_work_dir
+    log_context = {"task_id": int(review["task_id"]), "ui_path": get_ui_path(""),
+                   "core_path": get_core_path(""), "work_dir": get_work_dir()}
 
     def worker():
+        from task_logging import set_task_context
+        from agents import write_ui_log
+        set_task_context(**log_context)
         tokens = None
         try:
             if not db.update_shadow_review(review_id, "running"):
                 return
+            write_ui_log(f"[SHADOW] 审查开始：{review_id}")
             from langchain_core.messages import HumanMessage, SystemMessage
             from agents import create_llm
-            max_tokens = int((review.get("trigger") or {}).get("policy", {}).get("max_shadow_tokens", 30000))
+            max_tokens = (review.get("trigger") or {}).get("policy", {}).get("max_shadow_tokens")
             previous_tokens = db.shadow_token_usage(int(review["task_id"]))
-            if previous_tokens >= max_tokens:
+            if max_tokens is not None and previous_tokens >= max_tokens:
                 db.update_shadow_review(review_id, "failed", {"reason": "shadow_budget_exhausted"})
                 return
             compact = []
@@ -216,6 +227,9 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                 "hypotheses": current_hypotheses or [],
                 "main_decision": main_decision or {},
             }
+            while len(json.dumps(prompt, ensure_ascii=False)) > max_chars and len(compact) > 1:
+                compact.pop(0)
+            prompt_text = json.dumps(prompt, ensure_ascii=False)
             system = (
                 "你是安全测试的异步影子审查 Agent。你没有执行权限，只审查共享测试事件。"
                 "寻找主线没有覆盖的高影响盲点、证据冲突、过早收尾和工具问题；"
@@ -228,23 +242,31 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                 '"affected_action_ids":[],"requested_block":false}],"overall":"no_action|queue|block_local_decision"}'
             )
             llm = create_llm("SHADOW", temperature=0.0)
+            from agent_manager import agent_manager
+            cfg = agent_manager.get_all_agent_configs().get("shadow", {})
+            system += "\n" + str(cfg.get("goal", "")) + "\n" + str(cfg.get("backstory", ""))
             response = llm.invoke([
                 SystemMessage(content=system),
-                HumanMessage(content=json.dumps(prompt, ensure_ascii=False)[:max_chars]),
+                HumanMessage(content=prompt_text),
             ])
             usage = getattr(response, "usage_metadata", None) or {}
             tokens = usage.get("total_tokens")
             if tokens is not None:
                 tokens = max(0, int(tokens))
                 db.record_shadow_tokens(review_id, tokens)
-            if tokens is not None and previous_tokens + tokens > max_tokens:
+            if max_tokens is not None and tokens is not None and previous_tokens + tokens > max_tokens:
                 db.update_shadow_review(review_id, "failed", {
                     "reason": "shadow_budget_exhausted", "shadow_tokens": tokens,
                     "previous_shadow_tokens": previous_tokens, "max_shadow_tokens": max_tokens,
                 }, tokens)
                 return
             raw = getattr(response, "content", response)
-            parsed = json.loads(str(raw or "{}"))
+            raw = str(raw or "{}").strip()
+            if raw.startswith('```') and raw.endswith('```'):
+                raw = raw[3:-3].strip()
+                if raw.startswith('json'):
+                    raw = raw[4:].strip()
+            parsed = json.loads(raw)
             if not isinstance(parsed, dict):
                 raise ValueError("shadow output must be object")
             items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
@@ -262,8 +284,22 @@ def run_review_async(review: dict, target: str = "", task_contract: dict | None 
                     payload={"review_id": review_id, "status": "completed", "output": output},
                     summary=f"shadow review {review_id} completed",
                 )
+                write_ui_log(f"[SHADOW] 审查完成：{review_id}，{len(items)} 条建议，结论：{output['overall']}")
+                for item in output["items"]:
+                    if isinstance(item, dict):
+                        write_ui_log("[SHADOW] " + ("已覆盖：" if item.get("covered") else "建议：") + str(item.get("claim", ""))
+                                     + "；验证方式：" + str((item.get("suggested_check") or {}).get("intent", "")))
         except Exception as exc:
             db.update_shadow_review(review_id, "failed", {"error": str(exc)[:500]}, tokens)
+        finally:
+            saved = db.get_shadow_review(review_id) or {}
+            if saved.get("status") in {"failed", "expired"}:
+                write_ui_log(f"[SHADOW] 审查{'失败' if saved['status'] == 'failed' else '已过期'}：{review_id}，"
+                             + str((saved.get("output") or {}).get("reason") or (saved.get("output") or {}).get("error") or "快照已失效"))
+            from logbus import logbus
+            logbus.broadcast_mission({"task_id": int(review["task_id"]),
+                "shadow_reviews": db.list_shadow_reviews(int(review["task_id"]), limit=20)}, task_id=int(review["task_id"]))
+            set_task_context()
 
     thread = threading.Thread(target=worker, daemon=True, name=f"shadow-{review_id}")
     thread.start()

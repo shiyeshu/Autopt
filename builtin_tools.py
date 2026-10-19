@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger("autopt.task.tools")
 # builtin_tools.py - 内置常用网络工具
 # 提供: HTTP GET / HTTP POST / DNS 解析 / TCP 端口探测 / WHOIS 查询
 # 全部使用 Python 标准库实现（urllib / socket / subprocess），不依赖第三方库。
@@ -92,7 +94,7 @@ class HttpGetToolInput(BaseModel):
 @tool(args_schema=HttpGetToolInput)
 def http_get_tool(url: str, timeout: int = 30, headers: str = "") -> str:
     """发送 HTTP GET 请求，返回状态码、响应头与响应正文（正文最多前 5000 字符），用于信息收集与漏洞验证。"""
-    print(f"[BUILTIN TOOL] 🔗 HTTP GET -> {url}")
+    logger.debug(f"[BUILTIN TOOL] 🔗 HTTP GET -> {url}")
     try:
         timeout = max(1, int(timeout))
     except Exception:
@@ -139,7 +141,7 @@ class HttpPostToolInput(BaseModel):
 def http_post_tool(url: str, data: str = "", content_type: str = "application/x-www-form-urlencoded",
                    timeout: int = 30, headers: str = "") -> str:
     """发送 HTTP POST 请求，data 为请求体文本，返回状态码、响应头与响应正文（最多前 5000 字符），用于表单提交与接口测试。"""
-    print(f"[BUILTIN TOOL] 📤 HTTP POST -> {url}")
+    logger.debug(f"[BUILTIN TOOL] 📤 HTTP POST -> {url}")
     try:
         timeout = max(1, int(timeout))
     except Exception:
@@ -183,7 +185,7 @@ class DnsLookupToolInput(BaseModel):
 def dns_lookup_tool(hostname: str) -> str:
     """DNS 解析：使用系统 DNS 查询域名对应的所有 IPv4/IPv6 地址（socket.getaddrinfo），用于确认目标真实 IP。"""
     hostname = str(hostname).strip()
-    print(f"[BUILTIN TOOL] 🌐 DNS lookup -> {hostname}")
+    logger.debug(f"[BUILTIN TOOL] 🌐 DNS lookup -> {hostname}")
 
     try:
         infos = socket.getaddrinfo(hostname, None)
@@ -231,7 +233,7 @@ def port_probe_tool(host: str, port: int, timeout: int = 3) -> str:
     except Exception:
         timeout = 3
     host = str(host).strip()
-    print(f"[BUILTIN TOOL] 🔍 Port probe -> {host}:{port} (timeout={timeout}s)")
+    logger.debug(f"[BUILTIN TOOL] 🔍 Port probe -> {host}:{port} (timeout={timeout}s)")
 
     service = "unknown"
     try:
@@ -268,7 +270,7 @@ class WhoisLookupToolInput(BaseModel):
 def whois_lookup_tool(domain: str) -> str:
     """WHOIS 查询：优先调用系统 whois 命令查询域名注册信息；系统未安装 whois 时返回友好提示。"""
     domain = str(domain).strip().lower()
-    print(f"[BUILTIN TOOL] 📇 WHOIS lookup -> {domain}")
+    logger.debug(f"[BUILTIN TOOL] 📇 WHOIS lookup -> {domain}")
 
     try:
         proc = subprocess.run(

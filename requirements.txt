@@ -1,9 +1,10 @@
 # AutoPT 依赖（下限版本；避免锁死导致其他 Python 版本安装失败）
-# 兼容 Python 3.9+（langchain 1.x / langgraph 1.x 要求 >=3.9）
+# Python 3.10+；正式版本的已验证依赖见 requirements.lock.txt
 fastapi>=0.111.0
 uvicorn>=0.29.0
 python-multipart>=0.0.9
 python-dotenv>=1.0.0
+tldextract>=5.3,<6
 pydantic>=2.7.0
 PyYAML>=6.0
 langchain>=1.0.0

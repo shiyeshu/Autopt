@@ -13,8 +13,7 @@
 
 ```bash
 # 在项目根目录
-# 1) 准备环境变量（推荐复制一份用于配置）
-cp .env.example .env        # 不存在则手动创建，见第 3 节
+# 1) 准备环境变量（本仓库不提交 .env.example，按第 3 节手动创建 .env）
 
 # 2) 构建并启动
 docker compose up -d --build
@@ -22,10 +21,10 @@ docker compose up -d --build
 # 3) 查看状态
 docker compose ps
 curl http://127.0.0.1:8080/api/v1/health
-# {"ok":true,"app":"AutoPT","api":"v1","version":"2.0"}
+# {"ok":true,"app":"AutoPT","api":"v1","version":"2.1.5"}
 ```
 
-访问 `http://127.0.0.1:8080`，默认账号 **admin / admin123**（可用 `AUTH_PASSWORD` 覆盖）。
+访问 `http://127.0.0.1:8080`，账号为 `admin`。密码取自 `AUTH_PASSWORD`；未设置时首次启动随机生成，并写入 `data/initial-admin-password.txt`。
 
 **常用命令**：
 
@@ -56,7 +55,7 @@ INSPECTOR_MODEL=deepseek-chat
 HTML_REPORTER_MODEL=deepseek-chat
 # 或仅设全局 OPENAI_API_KEY 即可
 
-AUTH_PASSWORD=your-admin-password  # Web 登录密码（默认 admin123）
+AUTH_PASSWORD=your-admin-password  # Web 登录密码；留空时首次启动随机生成
 EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1   # RAG 远程 embedding（可选）
 EMBEDDING_API_KEY=sk-xxx
 EMBEDDING_MODEL=BAAI/bge-m3

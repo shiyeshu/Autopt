@@ -15,12 +15,12 @@ import database as db
 TOKEN_TTL = 7 * 24 * 3600  # 7 天
 _PBKDF2_ITER = 200_000
 
-# AUTH_PASSWORD 从 DB settings 读取（全量 DB 化）；缺省 admin123
+# AUTH_PASSWORD 从 DB settings 读取（全量 DB 化）；缺失时首次启动随机生成
 try:
     _auth_pwd = db.get_setting("AUTH_PASSWORD", "") or ""
 except Exception:
     _auth_pwd = ""
-_default_password = str(_auth_pwd).strip() or "admin123"
+_default_password = os.environ.get("AUTOPT_INITIAL_ADMIN_PASSWORD") or str(_auth_pwd).strip()
 
 
 def _hash_password(password: str, salt: str) -> str:
@@ -31,9 +31,20 @@ def _hash_password(password: str, salt: str) -> str:
 
 def _ensure_default_user():
     """确保存在默认用户（admin），首次启动自动创建。"""
-    if db.get_user("admin") is None:
+    if not db.has_users():
+        password = _default_password
+        if not password:
+            password = secrets.token_urlsafe(24)
+            path = db.DB_PATH.parent / "initial-admin-password.txt"
+            path.write_text(password + "\n", encoding="utf-8")
+            import logging
+            logging.getLogger("uvicorn.error").info("Initial admin password saved locally: %s", path)
+            try:
+                path.chmod(0o600)
+            except OSError:
+                pass
         salt = secrets.token_hex(16)
-        db.create_user("admin", _hash_password(_default_password, salt), salt)
+        db.create_user("admin", _hash_password(password, salt), salt)
 
 
 class AuthManager:

@@ -4,7 +4,7 @@
     <div class="hero">
       <div class="hero-info">
         <h1>AutoPT 控制台</h1>
-        <p>AI 自动化渗透测试平台 · LangGraph 多 Agent 协作 · 日志实时可视化</p>
+        <p>授权安全测试平台 · 连续主线 · 证据驱动 · 可恢复任务</p>
       </div>
       <div class="hero-actions">
         <el-button type="primary" size="large" @click="$router.push('/mission')">
@@ -86,6 +86,8 @@
         </el-table>
       </el-card>
     </div>
+
+    <ChangelogPanel />
   </div>
 </template>
 
@@ -93,6 +95,7 @@
 import { ref, computed, onActivated } from 'vue'
 import { overviewApi, taskApi } from '../api'
 import { appStore } from '../stores/app'
+import ChangelogPanel from '../components/ChangelogPanel.vue'
 
 const stats = ref({ task_count: 0, project_count: 0, asset_count: 0, report_count: 0 })
 const recentTasks = ref([])

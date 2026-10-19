@@ -6,7 +6,7 @@
     <!-- 已登录：主布局 -->
     <el-container v-else class="app-shell">
     <!-- 侧边栏 -->
-    <el-aside :width="collapsed ? '64px' : '220px'" class="app-aside">
+    <el-aside :width="collapsed ? '64px' : '220px'" class="app-aside" :class="{ 'mobile-hidden': collapsed }">
       <div class="brand" @click="$router.push('/')">
         <el-icon :size="28" color="#10b981"><Shield /></el-icon>
         <span v-if="!collapsed" class="brand-name">AutoPT</span>
@@ -109,7 +109,7 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import {
@@ -142,7 +142,11 @@ import { appStore } from './stores/app'
 
 const route = useRoute()
 // 侧边栏收起状态持久化
-const collapsed = ref(localStorage.getItem('autopt-sidebar') === '1')
+const smallScreen = window.matchMedia('(max-width: 700px)')
+const collapsed = ref(smallScreen.matches || localStorage.getItem('autopt-sidebar') === '1')
+const updateScreen = event => { if (event.matches) collapsed.value = true }
+onMounted(() => smallScreen.addEventListener('change', updateScreen))
+onBeforeUnmount(() => smallScreen.removeEventListener('change', updateScreen))
 
 function toggleSidebar() {
   collapsed.value = !collapsed.value
@@ -221,6 +225,16 @@ async function onUserCommand(cmd) {
 </script>
 
 <style scoped>
+@media (max-width: 700px) {
+  .app-aside { position: fixed; left: 0; top: 52px; bottom: 0; z-index: 100; }
+  .app-aside.mobile-hidden { display: none; }
+  .app-main { min-width: 0; }
+  .app-shell .app-topbar { padding: 0 8px; }
+  .app-shell .topbar-left, .app-shell .topbar-right { gap: 4px; }
+  .page-title { white-space: nowrap; }
+  .status-chip { display: none; }
+  .app-shell .app-content { padding: 12px; }
+}
 .app-shell {
   height: 100vh;
   width: 100%;

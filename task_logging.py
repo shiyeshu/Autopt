@@ -38,7 +38,8 @@ def append_event(task_id: int, kind: str, actor: str = "system", payload: dict |
 def record_execution_result(command: str, status: str, exit_code: int | None,
                            stdout: str = "", stderr: str = "", duration: float = 0.0,
                            task_id=None, tool_id: str = "execution_tool",
-                           timed_out: bool = False, cancelled: bool = False) -> dict | None:
+                           timed_out: bool = False, cancelled: bool = False,
+                           request_kind: str = "target", metadata: dict | None = None) -> dict | None:
     """持久化一次执行结果和结构化事件；返回事件或 None（兼容旧执行器）。"""
     tid = task_id or get_task_id()
     if not tid:
@@ -73,9 +74,11 @@ def record_execution_result(command: str, status: str, exit_code: int | None,
         "cancelled": bool(cancelled), "stdout_artifact": out_path,
         "stderr_artifact": err_path, "stdout_size": len(stdout),
         "stderr_size": len(stderr), "content_sha256": digest,
+        "request_kind": request_kind,
+        **(metadata or {}),
     }
     event = append_event(
-        tid, "test", actor="main", payload=payload,
+        tid, "test" if request_kind == "target" else "preparation", actor="main", payload=payload,
         parent_action_id=get_active_action_id(),
         summary=(stdout or stderr or f"status={status}")[:1000],
         artifact_dir=artifact_dir, content_sha256=digest,
@@ -154,11 +157,11 @@ _COMPLETION_PROTOCOL = (
 )
 
 
-def get_scene_hint(default: str = "") -> str:
+def get_scene_hint(default: str = "", include_completion_protocol: bool = True) -> str:
     base = getattr(_local, "scene_hint", None) or default
     if not base:
         return ""
-    return base + _COMPLETION_PROTOCOL
+    return base + (_COMPLETION_PROTOCOL if include_completion_protocol else "")
 
 
 def get_stop_event():

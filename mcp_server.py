@@ -33,7 +33,7 @@ _TOOL_TIMEOUT = 300  # 秒；覆盖长任务结果等待
 mcp = MCPServer(
     name="autopt",
     title="AutoPT",
-    version="2.0",
+    version="2.1.5",
     description="AutoPT 智能自动化渗透测试平台（仅限授权目标）。",
     instructions=(
         "通过 MCP 调用 AutoPT 启动渗透测试任务并获取结果。"
@@ -103,26 +103,38 @@ def _dump(data: Any) -> str:
 @mcp.tool(name="autopt_start_mission",
           description="启动一个 AutoPT 渗透测试任务（异步执行，立即返回 task_id）。"
                       "仅限授权范围的安全测试。请用 autopt_mission_status / autopt_mission_result 轮询结果。")
-def autopt_start_mission(target: str, max_rounds: int = 50, requirement: str = "",
+def autopt_start_mission(target: str = '', max_rounds: int = 50, requirement: str = "",
                          scene_id: int | None = None, debate_limit: int = 3,
-                         project_name: str = "") -> str:
+                         project_name: str = "", start_mode: str = 'targets', targets: list[str] | None = None,
+                         engine: str = 'continuous', shadow_review: str = 'off',
+                         budgets: dict | None = None) -> str:
     """启动渗透测试任务。
 
     参数:
-        target: 测试目标（域名/IP/URL，仅限授权范围）
-        max_rounds: 对话式循环安全上限（默认 50，外部上限 200）
+        target: 兼容单目标或逐行多个目标；自然语言模式可留空
+        targets: 初始目标数组（域名/IP/URL），可代替 target
+        start_mode: language=自然语言任务，targets=多目标输入
+        max_rounds: 测试单元上限（默认 50，正数最多 200，0 表示 AI 自主结束）
         requirement: 本次测试的用户需求/重点方向
         scene_id: 场景编号（企业自测/SRC/攻防/CTF，可传 null）
         debate_limit: 指挥官/副官谏言回炉重试上限（默认 3）
         project_name: 结果归属项目（不存在自动创建）
+        engine: continuous=连续主线（默认），legacy=旧流程兼容
+        shadow_review: off=关闭（默认），async=异步影子审查
+        budgets: 可选预算字典，字段见 docs/protocol.md
     """
     payload = {
         "target": target,
+        "targets": targets,
+        "start_mode": start_mode,
         "max_rounds": max_rounds,
         "requirement": requirement,
         "scene_id": scene_id,
         "debate_limit": debate_limit,
         "project_name": project_name,
+        "engine": engine,
+        "shadow_review": shadow_review,
+        "budgets": budgets,
     }
     return _dump(_call("POST", "/api/v1/missions", payload))
 

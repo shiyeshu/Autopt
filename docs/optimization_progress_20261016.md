@@ -30,7 +30,7 @@ Ran 45 tests ... OK
 - Shadow review 输出带有 `hypothesis_id` / `hypothesis_version`；版本不匹配会标记为过期，禁止创建动作锁。
 - Shadow review 累计任务全部调用的 `usage_metadata.total_tokens`，包含解析失败/超额调用；达到任务上限后停止后续审查，超额输出不能创建锁。预算通过任务状态的 `budget_usage.shadow_tokens` 暴露。
 - Server 在发起影子审查时注入任务当前假设，确保版本校验使用最新状态。
-- `verify_migrations.py` 检查现有 SQLite 文件的完整 schema，并覆盖旧版 `tasks/assets` 缺列迁移。
+- `scripts/verify_migrations.py` 检查现有 SQLite 文件的完整 schema，并覆盖旧版 `tasks/assets` 缺列迁移。
 - `regression_runner.py --offline` 使用真实 legacy 图节点和 continuous 工具循环/runtime，替换模型与执行后端；另提供显式 `module:function` 适配器入口。缺少运行模式时拒绝执行，失败结果返回非零退出码。
 - 两种引擎各通过 5/5 fixture，包含成功、阴性响应、超时、范围阻断、工具适配。报告保存于 `docs/validation/engine_comparison_20261016.json`，这证明编排集成，不代表真实模型漏洞检出率。
 - 旧库迁移先补齐索引所需列，再建索引；已有任务/资产和时间戳保留，重复迁移幂等。当前工作数据库 schema 与 SQLite quick_check 均通过。

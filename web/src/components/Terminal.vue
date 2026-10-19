@@ -1,10 +1,17 @@
 <template>
   <div class="terminal-root">
+    <div class="terminal-toolbar">
+      <el-button v-if="!atBottom" size="small" :icon="Bottom" @click="followLatest">回到最新</el-button>
+      <el-radio-group v-model="displayMode" size="small" aria-label="终端显示模式">
+        <el-radio-button value="simple">简约</el-radio-button>
+        <el-radio-button value="detailed">详细</el-radio-button>
+      </el-radio-group>
+    </div>
     <!-- 滚动区（默认为空；挂载时跳过历史日志，只显示之后的新日志） -->
     <div ref="scrollRef" class="terminal-scroll" @scroll="onScroll">
       <div class="terminal-body" ref="bodyRef">
         <div
-          v-for="row in rows"
+          v-for="row in visibleRows"
           :key="row.id"
           class="term-row"
           :class="{ 'reply-row': row.role === 'reply', 'exec-row': row.role === 'exec' }"
@@ -46,8 +53,9 @@
 
     <!-- 状态栏 -->
     <div class="terminal-statusbar">
-      <span>{{ rows.length }} 行</span>
+      <span>{{ visibleRows.length }} 条</span>
       <span
+        v-if="displayMode === 'detailed'"
         class="thought-toggle-btn"
         :title="thoughtCollapsed ? '点击展开全部思考' : '点击折叠全部思考'"
         @click="toggleThoughtCollapsed"
@@ -63,9 +71,10 @@
 </template>
 
 <script setup>
-import { ref, watch, nextTick, onBeforeUnmount } from 'vue'
+import { computed, ref, toRef, watch, nextTick, onBeforeUnmount } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
+import { Bottom } from '@element-plus/icons-vue'
 import { missionApi } from '../api'
 import { useTerminalSocket } from '../composables/useTerminalSocket'
 import {
@@ -74,6 +83,7 @@ import {
   stripMdHeadings,
   decodeLineBreaks,
   ROLE_COLORS,
+  simpleTerminalRows,
 } from '../utils/terminalParser'
 
 const props = defineProps({
@@ -85,11 +95,17 @@ const props = defineProps({
 
 const emit = defineEmits(['mission'])
 
-const AUTO_SCROLL_THRESHOLD = 0.98
+const AUTO_SCROLL_THRESHOLD = 24
 
 const scrollRef = ref(null)
 const bodyRef = ref(null)
 const rows = ref([])
+const displayMode = ref(localStorage.getItem('autopt-terminal-mode') === 'detailed' ? 'detailed' : 'simple')
+const visibleRows = computed(() => displayMode.value === 'detailed' ? rows.value : simpleTerminalRows(rows.value))
+watch(displayMode, value => {
+  localStorage.setItem('autopt-terminal-mode', value)
+  scheduleScroll()
+})
 const streamError = ref('')
 const atBottom = ref(true)
 const currentReply = ref(null)
@@ -243,13 +259,22 @@ function pushLine(line) {
   scheduleScroll()
 }
 
+let previousScrollTop = 0
+
 function onScroll() {
   const el = scrollRef.value
   if (!el) return
-  const pct = el.scrollTop + el.clientHeight >= el.scrollHeight
-    ? 1
-    : (el.scrollTop + el.clientHeight) / el.scrollHeight
-  atBottom.value = pct >= AUTO_SCROLL_THRESHOLD
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= AUTO_SCROLL_THRESHOLD
+  // Added rows and toolbar resizing can emit scroll events without user movement.
+  if (!atBottom.value || el.scrollTop < previousScrollTop - 1 || nearBottom) {
+    atBottom.value = nearBottom
+  }
+  previousScrollTop = el.scrollTop
+}
+
+function followLatest() {
+  atBottom.value = true
+  scheduleScroll()
 }
 
 // 滚动合并（性能优化: 连续日志行时用 RAF 合并滚动，避免逐行 nextTick 导致卡顿）
@@ -261,13 +286,9 @@ async function scheduleScroll() {
     scrollRaf = null
     await nextTick()
     const el = scrollRef.value
-    if (!el) return
-    // 在 RAF 回调时重新计算是否在底部（避免"用户上滚时被强制拉回"）
-    const atBottomNow =
-      el.scrollTop + el.clientHeight >= el.scrollHeight - 4
-    if (atBottomNow) {
-      el.scrollTop = el.scrollHeight
-    }
+    if (!el || !atBottom.value) return
+    el.scrollTop = el.scrollHeight
+    previousScrollTop = el.scrollTop
   })
 }
 
@@ -277,6 +298,7 @@ function clear() {
   currentReply.value = null
   currentThought.value = null
   atBottom.value = true
+  previousScrollTop = 0
 }
 
 // ---------- 方案D: WebSocket 实时接收（带降级轮询） ----------
@@ -325,7 +347,7 @@ watch(
 )
 
 const { connected, reconnecting, degraded } = useTerminalSocket({
-  taskId: props.taskId,
+  taskId: toRef(props, 'taskId'),
   onLog: handleLog,
   onMission: handleMission,
   onResync: handleResync,
@@ -365,6 +387,14 @@ defineExpose({ clear })
 }
 
 /* 滚动区 */
+.terminal-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--term-border);
+  flex-shrink: 0;
+}
 .terminal-scroll {
   flex: 1;
   min-height: 0;
@@ -512,7 +542,8 @@ defineExpose({ clear })
 .terminal-statusbar {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 10px;
+  flex-wrap: wrap;
   padding: 5px 14px;
   background: var(--term-statusbar-bg);
   border-top: 1px solid var(--term-border);

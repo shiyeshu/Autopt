@@ -1,7 +1,7 @@
 // composables/useTerminalSocket.js
 // 方案D: WebSocket 实时日志客户端（断线自动重连 + seq 补齐 + 轮询降级）
 // 多任务: taskId 订阅指定任务的日志流，切换任务时自动重连
-import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, unref, watch, onMounted, onBeforeUnmount } from 'vue'
 
 export function useTerminalSocket({ taskId, onLog, onMission, onResync }) {
   const connected = ref(false)
@@ -18,11 +18,12 @@ export function useTerminalSocket({ taskId, onLog, onMission, onResync }) {
 
   // ---------- WebSocket 主路径 ----------
   function connect() {
+    if (closed) return
     const proto = location.protocol === 'https:' ? 'wss' : 'ws'
     const token = localStorage.getItem('autopt-token') || ''
     let url = `${proto}://${location.host}/ws/logs?token=${encodeURIComponent(token)}`
-    if (taskId) {
-      url += `&task_id=${encodeURIComponent(taskId)}`
+    if (unref(taskId)) {
+      url += `&task_id=${encodeURIComponent(unref(taskId))}`
     }
     try {
       ws = new WebSocket(url)
@@ -30,8 +31,10 @@ export function useTerminalSocket({ taskId, onLog, onMission, onResync }) {
       fallbackToPolling()
       return
     }
+    const socket = ws
 
     ws.onopen = () => {
+      if (socket !== ws || closed) return
       connected.value = true
       reconnecting.value = false
       retry = 0
@@ -43,6 +46,7 @@ export function useTerminalSocket({ taskId, onLog, onMission, onResync }) {
     }
 
     ws.onmessage = (e) => {
+      if (socket !== ws || closed) return
       let msg
       try {
         msg = JSON.parse(e.data)
@@ -72,6 +76,7 @@ export function useTerminalSocket({ taskId, onLog, onMission, onResync }) {
     }
 
     ws.onclose = () => {
+      if (socket !== ws || closed) return
       connected.value = false
       clearInterval(heartbeat)
       if (!closed) {
@@ -108,7 +113,7 @@ export function useTerminalSocket({ taskId, onLog, onMission, onResync }) {
       try {
         const token = localStorage.getItem('autopt-token') || ''
         let url = `/api/logs/poll?position=${position}&size=${size}&meta_only=0`
-        if (taskId) url += `&task_id=${encodeURIComponent(taskId)}`
+        if (unref(taskId)) url += `&task_id=${encodeURIComponent(unref(taskId))}`
         const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
         if (res.status === 401) {
           window.location.href = '/login'
@@ -154,7 +159,7 @@ export function useTerminalSocket({ taskId, onLog, onMission, onResync }) {
 
   // 切换任务：断开并重连（lastSeq 重置为 0，新任务不推历史）
   watch(
-    () => taskId,
+    () => unref(taskId),
     (n, o) => {
       if (n === o) return
       closed = true

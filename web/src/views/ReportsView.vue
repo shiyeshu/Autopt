@@ -34,20 +34,51 @@
     <el-empty v-if="!loading && reports.length === 0" description="暂无报告，任务完成后自动生成" />
 
     <div class="table-toolbar">
+      <el-input v-model="query" placeholder="搜索目标或报告名称" clearable class="report-search" @input="page = 1" />
+      <el-checkbox :model-value="pageSelected" :indeterminate="pagePartSelected" @change="selectPage">全选本页</el-checkbox>
+      <el-button text @click="selectAll">全选筛选结果</el-button>
+      <el-button text :disabled="!selected.length" @click="selected = []">清空选择</el-button>
+      <span>已选 {{ selected.length }} 项</span>
       <el-button type="danger" plain :disabled="!selected.length" @click="batchRemove">
         <el-icon style="margin-right: 4px"><Delete /></el-icon>
         批量删除
       </el-button>
+      <el-radio-group v-model="viewMode" size="small" aria-label="报告显示方式">
+        <el-radio-button value="cards" title="卡片视图" aria-label="卡片视图"><el-icon><Grid /></el-icon></el-radio-button>
+        <el-radio-button value="list" title="列表视图" aria-label="列表视图"><el-icon><List /></el-icon></el-radio-button>
+      </el-radio-group>
     </div>
 
-    <div class="report-grid">
+    <el-table v-if="viewMode === 'list'" :data="paged" row-key="group" class="report-list">
+      <el-table-column width="48">
+        <template #default="{ row }"><el-checkbox :model-value="isSelected(row)" :aria-label="`选择 ${row.target || row.group}`" @change="value => toggleSelect(row, value)" /></template>
+      </el-table-column>
+      <el-table-column prop="target" label="目标" min-width="220" show-overflow-tooltip />
+      <el-table-column prop="time" label="生成时间" width="180" />
+      <el-table-column label="格式" width="140"><template #default="{ row }">{{ [row.md ? 'Markdown' : '', row.html ? 'HTML' : ''].filter(Boolean).join(' / ') }}</template></el-table-column>
+      <el-table-column label="操作" width="240" fixed="right">
+        <template #default="{ row }">
+          <el-button v-if="row.html || row.md" size="small" @click="previewReport(row)">预览</el-button>
+          <el-dropdown @command="cmd => exportReport(row, cmd)"><el-button size="small">导出<el-icon><ArrowDown /></el-icon></el-button>
+            <template #dropdown><el-dropdown-menu>
+              <el-dropdown-item command="md" :disabled="!row.md">Markdown</el-dropdown-item>
+              <el-dropdown-item command="html" :disabled="!row.html">HTML</el-dropdown-item>
+              <el-dropdown-item command="txt" :disabled="!row.md">TXT 纯文本</el-dropdown-item>
+              <el-dropdown-item command="pdf" :disabled="!row.html">PDF</el-dropdown-item>
+            </el-dropdown-menu></template>
+          </el-dropdown>
+          <el-button size="small" type="danger" plain @click="removeGroup(row)">删除</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+    <div v-else class="report-grid">
       <el-card v-for="r in paged" :key="r.group" shadow="hover" class="report-card">
         <div class="rc-head">
           <el-checkbox :model-value="isSelected(r)" @change="(v) => toggleSelect(r, v)" />
           <div class="rc-icon"><el-icon :size="26" color="#f59e0b"><Document /></el-icon></div>
           <div class="rc-info">
             <div class="rc-target">{{ r.target || r.group }}</div>
-            <div class="rc-time">{{ r.time }} · {{ r.files.length }} 个格式</div>
+            <div class="rc-time">{{ r.time }} · {{ [r.md, r.html].filter(Boolean).length }} 个格式</div>
           </div>
         </div>
 
@@ -120,6 +151,7 @@
         <iframe
           v-if="previewHtml"
           :src="previewUrl"
+          sandbox=""
           class="preview-iframe"
         ></iframe>
         <pre v-else class="preview-md">{{ previewText }}</pre>
@@ -171,15 +203,19 @@
 
 <script setup>
 import { ref, computed, watch, onActivated } from 'vue'
+import { Grid, List } from '@element-plus/icons-vue'
 import { reportApi, vulnApi, taskApi, sceneApi } from '../api'
 
 const reports = ref([])
 const loading = ref(false)
+const query = ref('')
+const viewMode = ref(localStorage.getItem('autopt-report-view') === 'list' ? 'list' : 'cards')
+watch(viewMode, value => localStorage.setItem('autopt-report-view', value))
 
 // 分页
 const page = ref(1)
 const pageSize = ref(20)
-const filtered = computed(() => reports.value)
+const filtered = computed(() => reports.value.filter(r => `${r.target} ${r.group}`.toLowerCase().includes(query.value.trim().toLowerCase())))
 const paged = computed(() => {
   const start = (page.value - 1) * pageSize.value
   return filtered.value.slice(start, start + pageSize.value)
@@ -193,21 +229,26 @@ watch(filtered, clampPage)
 // 批量删除（按报告组，收集所有选中组的文件 name 列表）
 const selected = ref([])
 function isSelected(r) {
-  return selected.value.includes(r)
+  return selected.value.includes(r.group)
 }
 function toggleSelect(r, checked) {
   if (checked) {
-    if (!selected.value.includes(r)) selected.value.push(r)
+    if (!isSelected(r)) selected.value.push(r.group)
   } else {
-    selected.value = selected.value.filter((x) => x !== r)
+    selected.value = selected.value.filter((x) => x !== r.group)
   }
 }
+const pageSelected = computed(() => paged.value.length > 0 && paged.value.every(isSelected))
+const pagePartSelected = computed(() => !pageSelected.value && paged.value.some(isSelected))
+function selectPage(checked) { paged.value.forEach(r => toggleSelect(r, checked)) }
+function selectAll() { selected.value = [...new Set([...selected.value, ...filtered.value.map(r => r.group)])] }
 async function batchRemove() {
   if (!selected.value.length) return
-  await ElMessageBox.confirm(`确定删除选中的 ${selected.value.length} 个报告组？`, '批量删除', {
+  const confirmed = await ElMessageBox.confirm(`确定删除选中的 ${selected.value.length} 个报告组？`, '批量删除', {
     type: 'warning',
-  })
-  const names = selected.value.flatMap((r) => r.files.map((f) => f.name))
+  }).catch(() => false)
+  if (confirmed === false) return
+  const names = reports.value.filter(isSelected).flatMap((r) => r.files.map((f) => f.name))
   await reportApi.remove(names)
   ElMessage.success('已删除')
   selected.value = []
@@ -312,6 +353,7 @@ async function load() {
   try {
     const res = await reportApi.list()
     reports.value = res.data
+    selected.value = selected.value.filter(group => reports.value.some(r => r.group === group))
   } finally {
     loading.value = false
   }
@@ -361,6 +403,7 @@ onActivated(load)
   display: flex;
   flex-direction: column;
   gap: 16px;
+  min-width: 0;
 }
 .page-head {
   display: flex;
@@ -381,8 +424,14 @@ onActivated(load)
   display: flex;
   align-items: center;
   justify-content: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
   margin-bottom: 12px;
 }
+.report-search { width: 240px; max-width: 100%; }
+.report-list { width: 100%; }
+.report-list :deep(.el-dropdown) { margin: 0 8px; }
+@media (max-width: 700px) { .page-head, .head-actions { flex-wrap: wrap; gap: 12px; } .report-grid { grid-template-columns: minmax(0, 1fr); } }
 .pager-row {
   display: flex;
   justify-content: flex-end;
@@ -446,11 +495,16 @@ onActivated(load)
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 .cve-search {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
 }
+.rc-info { min-width: 0; }
+.rc-size { overflow-wrap: anywhere; }
 .cve-detail {
   display: flex;
   flex-direction: column;

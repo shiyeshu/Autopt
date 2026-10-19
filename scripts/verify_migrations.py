@@ -1,7 +1,7 @@
 """Deployment smoke check for the SQLite schema.
 
 Run from the project root after upgrading the application:
-    python verify_migrations.py
+    python scripts/verify_migrations.py
 
 The command applies the normal idempotent migrations to the selected database,
 then fails with the exact missing table/column list if an upgrade is partial.
@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import database
 
 

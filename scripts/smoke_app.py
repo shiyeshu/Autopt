@@ -30,7 +30,7 @@ def cleanup_temporary_directory(directory):
 
 
 def main() -> int:
-    root = Path(__file__).resolve().parent
+    root = Path(__file__).resolve().parents[1]
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -39,6 +39,7 @@ def main() -> int:
         cleanup.callback(cleanup_temporary_directory, directory)
         tmp = directory.name
         env = {**os.environ, "AUTOPT_DB_PATH": str(Path(tmp) / "smoke.db"),
+               "AUTOPT_INITIAL_ADMIN_PASSWORD": "isolated-smoke-password",
                "OPENAI_API_KEY": "offline-smoke-no-model-calls"}
         log_path = Path(tmp) / "server.log"
         with log_path.open("wb") as log:
@@ -80,7 +81,7 @@ def main() -> int:
                 assert json.loads(request("/api/v1/health"))["ok"]
                 request("/api/overview", expected=401)
                 request("/api/v1/missions", expected=401)
-                auth = json.loads(request("/api/auth/login", {"username": "admin", "password": "admin123"}))
+                auth = json.loads(request("/api/auth/login", {"username": "admin", "password": "isolated-smoke-password"}))
                 token = auth["token"]
                 assert json.loads(request("/api/auth/me", token=token))["username"] == "admin"
                 json.loads(request("/api/overview", token=token))

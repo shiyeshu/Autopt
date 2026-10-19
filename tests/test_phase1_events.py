@@ -34,12 +34,23 @@ class EventStoreTests(unittest.TestCase):
                                                {"policy": {"max_shadow_tokens": budget}})
         response = SimpleNamespace(content=content, usage_metadata={"total_tokens": tokens})
         model = SimpleNamespace(invoke=lambda messages: response)
-        fake_agents = SimpleNamespace(create_llm=lambda *args, **kw: model)
+        self.shadow_logs = []
+        fake_agents = SimpleNamespace(create_llm=lambda *args, **kw: model, write_ui_log=self.shadow_logs.append)
         with patch.dict(sys.modules, {"agents": fake_agents}):
             thread = shadow_review.run_review_async(review)
             thread.join(timeout=10)
             self.assertFalse(thread.is_alive())
         return database.get_shadow_review(review["review_id"])
+
+    def test_shadow_outputs_and_failure_reasons_are_published_and_default_has_no_token_cap(self):
+        self.assertIsNone(shadow_review.ReviewPolicy().max_shadow_tokens)
+        first = self._run_shadow('```json\n{"items":[{"claim":"检查业务认证", "suggested_check":{"intent":"对照未登录响应"}}]}\n```', 40000, budget=None)
+        self.assertEqual('completed', first['status'])
+        self.assertIn('检查业务认证', '\n'.join(self.shadow_logs))
+        self.assertIn('审查完成', '\n'.join(self.shadow_logs))
+        failed = self._run_shadow('invalid', 1, budget=None)
+        self.assertEqual('failed', failed['status'])
+        self.assertIn('审查失败', '\n'.join(self.shadow_logs))
 
     def test_shadow_task_budget_includes_all_calls(self):
         first = self._run_shadow('{"items":[]}', 6)
@@ -62,7 +73,7 @@ class EventStoreTests(unittest.TestCase):
         def invoke(messages):
             database.update_shadow_review(review["review_id"], "expired", {"reason": "snapshot_stale"})
             return SimpleNamespace(content='{"items":[]}', usage_metadata={"total_tokens": 7})
-        fake_agents = SimpleNamespace(create_llm=lambda *args, **kw: SimpleNamespace(invoke=invoke))
+        fake_agents = SimpleNamespace(create_llm=lambda *args, **kw: SimpleNamespace(invoke=invoke), write_ui_log=lambda message: None)
         with patch.dict(sys.modules, {"agents": fake_agents}):
             thread = shadow_review.run_review_async(review)
             thread.join(timeout=10)
@@ -204,7 +215,9 @@ class EventStoreTests(unittest.TestCase):
             {"status": "not_retested"},
         )
         self.assertEqual(["evt_2"], finding["evidence_ids"])
-        self.assertEqual("uncertain", database.list_findings(self.task_id)[0]["status"])
+        # Nonexistent evidence is retained for diagnostics, never a target finding.
+        self.assertEqual("diagnostic", database.list_findings(self.task_id)[0]["status"])
+        self.assertEqual("info", database.list_findings(self.task_id)[0]["severity"])
 
     def test_actions_have_lifecycle_and_active_lock_blocks_start(self):
         event = database.append_mission_event(self.task_id, "observation", actor="main", payload={"ok": True})

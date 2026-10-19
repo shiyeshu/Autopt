@@ -1,58 +1,49 @@
+# Secrets / environment files (keep templates only)
 .env
- - 副本.env
+.env.*
+!.env.example
+!.env.sample
+.env - copy*
+.env - 副本*
+*.env - copy*
+*.env - 副本*
+.env.github_template
+.env_b
+.env.bak_*
+cookies.txt
+result.txt
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Runtime output
 final_report.md
 final_report.html
 mission.log
 ui_mission.log
-__pycache__
-
-# 本地敏感/运行产物
-.env.github_template
-.env_b
-cookies.txt
-result.txt
-reports/
-aptools/
-venv/
-
-# 本地启动脚本（含本机路径，不提交）
-start.bat
-
-# ���в�������Բ���
-final_report.md
-final_report.html
+*.log
 http_*_response.txt
 *_response.txt
-
-# ʱ������������б���
 autopt_*_*.md
 autopt_*_*.html
-
-# 运行时数据（SQLite/资产等）
-data/
-skills/*.md.bak
-
-
-# 扫描结果临时目录
+reports/
+logs/
 recon_results/
-
-
-# 任务工作目录（AI生成的脚本/结果）
 task_workspace/
 
-
-# Vue frontend (web/)
+# Local data / caches
+data/
+__pycache__/
+aptools/
+venv/
+skills/*.md.bak
+npm-cache/
+.npm-cache/
 web/node_modules/
 web/dist/
 web/.npm-cache/
 
-# npm cache (root)
-.npm-cache/
-# runtime logs
-logs/
-
-# env backups
-.env.bak_*
-
-# release builds
+# Local launchers / release builds
+start.bat
 dist_release/

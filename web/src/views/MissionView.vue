@@ -26,12 +26,20 @@
                 </el-select>
               </el-form-item>
 
-              <el-form-item label="目标 Target">
+              <el-form-item label="启动方式">
+                <el-radio-group v-model="startMode" size="small" aria-label="任务启动方式">
+                  <el-radio-button value="language" :disabled="engine === 'legacy'">自然语言</el-radio-button>
+                  <el-radio-button value="targets">多目标</el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+
+              <el-form-item v-if="startMode === 'targets'" label="任务目标">
                 <el-input
                   v-model="target"
-                  placeholder="例如: http://192.168.1.1 或 10.0.0.5"
-                  clearable
-                  @keyup.enter="handleStart"
+                  type="textarea"
+                  :autosize="{ minRows: 3, maxRows: 7 }"
+                  placeholder="每行一个域名、IP 或 URL"
+                  aria-label="任务目标列表"
                 >
                   <template #prefix>
                     <el-icon><Aim /></el-icon>
@@ -39,15 +47,26 @@
                 </el-input>
               </el-form-item>
 
+              <el-form-item v-if="startMode === 'targets'" label="任务指令（可选）">
+                <el-input v-model="taskInstruction" type="textarea" :autosize="{ minRows: 3, maxRows: 7 }" placeholder="描述本次任务的目标、测试方向、约束和完成要求" aria-label="新任务指令" />
+              </el-form-item>
+              <el-form-item v-else label="任务描述">
+                <el-input v-model="taskInstruction" type="textarea" :autosize="{ minRows: 6, maxRows: 12 }" placeholder="例如：测试 https://example.com 的业务接口，探索关联子域；只读验证，排除支付服务。" aria-label="自然语言任务" />
+              </el-form-item>
+
           <div class="two-col">
-            <el-form-item>
+            <el-form-item :class="{ 'unit-limit-field': engine === 'continuous' }">
               <template #label>
-                <span class="field-label"><el-icon><Lock /></el-icon> 安全上限(轮)</span>
+                <span class="field-label"><el-icon><Lock /></el-icon> 测试单元上限</span>
               </template>
-              <el-input-number v-model="safetyLimit" :min="1" :max="1000" style="width: 100%" />
-              <div class="field-tip">对话式循环防死循环兜底（默认 50）</div>
+              <el-radio-group v-if="engine === 'continuous'" v-model="completionMode" size="small" class="completion-mode" aria-label="任务结束方式">
+                <el-radio-button value="bounded">指定上限</el-radio-button>
+                <el-radio-button value="autonomous">AI 自主结束</el-radio-button>
+              </el-radio-group>
+              <el-input-number v-if="engine === 'legacy' || completionMode === 'bounded'" v-model="safetyLimit" :min="1" :max="1000" style="width: 100%" />
+              <div class="field-tip">准备、工具查询和报告不占用测试单元</div>
             </el-form-item>
-            <el-form-item>
+            <el-form-item v-if="engine === 'legacy'">
               <template #label>
                 <span class="field-label"><el-icon><ChatLineSquare /></el-icon> 谏言上限(次)</span>
               </template>
@@ -56,6 +75,17 @@
             </el-form-item>
           </div>
 
+          <div class="two-col">
+            <el-form-item label="执行引擎">
+              <el-select v-model="engine" style="width:100%">
+                <el-option label="连续主线（推荐）" value="continuous" />
+                <el-option label="旧流程（兼容）" value="legacy" />
+              </el-select>
+            </el-form-item>
+            <el-form-item v-if="engine === 'continuous'" label="异步影子审查">
+              <el-switch v-model="shadowEnabled" />
+            </el-form-item>
+          </div>
           <div class="two-col">
             <el-form-item>
               <template #label>
@@ -75,6 +105,24 @@
             </el-form-item>
           </div>
 
+          <el-collapse v-if="engine === 'continuous'" style="margin-bottom:12px">
+            <el-collapse-item v-if="currentTask" :title="`当前任务范围 · ${currentTask.targets?.length || 1} 个初始目标`" name="scope">
+              <div class="scope-section"><strong>初始目标</strong><div v-for="item in currentTask.targets || [currentTask.target]" :key="item">{{ item }}</div></div>
+              <div v-if="currentTask.scope?.scope_roots?.length" class="scope-section"><strong>关联资产探索范围</strong><div v-for="item in currentTask.scope.scope_roots" :key="item">{{ item }} 及其子域</div></div>
+              <div v-if="currentTask.scope?.excluded_hosts?.length" class="scope-section"><strong>排除主机</strong><div v-for="item in currentTask.scope.excluded_hosts" :key="item">{{ item }}</div></div>
+            </el-collapse-item>
+            <el-collapse-item title="目标范围与可选限制" name="budgets">
+              <div class="field-tip">以下限制均为可选，0 表示不限制。</div>
+              <el-form-item label="目标 HTTP 请求上限（0 不限制）"><el-input-number v-model="targetRequestLimit" :min="0" :max="20000" /></el-form-item>
+              <el-form-item label="工具准备调用上限（0 不限制）"><el-input-number v-model="preparationLimit" :min="0" :max="200" /></el-form-item>
+              <el-form-item label="MAIN 累计 Token 上限（0 不限制）"><el-input-number v-model="tokenLimit" :min="0" :max="16000000" :step="64000" /></el-form-item>
+              <div class="field-tip">仅手动填写正数时限制累计模型输入和输出；与上下文窗口大小无关。</div>
+              <el-form-item label="任务总时限/秒（0 不限制）"><el-input-number v-model="wallLimit" :min="0" :max="86400" /></el-form-item>
+              <el-form-item label="额外授权主机（逗号或换行分隔）"><el-input v-model="scopeHosts" type="textarea" :rows="2" /></el-form-item>
+              <el-form-item label="启用第三方批量扫描（请求数由工具控制）"><el-switch v-model="allowUnmeteredTools" /></el-form-item>
+              <div class="field-tip">仅测试明确列入范围的主机；发现子域不会自动扩展范围。第三方扫描器的网络动作单独记录。</div>
+            </el-collapse-item>
+          </el-collapse>
           <div class="ctrl-btns">
             <el-button
               type="primary"
@@ -146,6 +194,13 @@
           </div>
 
           <el-alert
+            v-if="currentTask?.stop_reason?.kind === 'budget'"
+            type="warning"
+            :title="currentTask.stop_reason.message"
+            :closable="false"
+            class="err-alert"
+          />
+          <el-alert
             v-if="currentTask && currentTask.last_error"
             type="error"
             :title="'上次任务失败: ' + currentTask.last_error"
@@ -170,7 +225,7 @@
                 </div>
                 <div class="task-item-target">{{ m.target || '-' }}</div>
                 <div class="task-item-meta">
-                  Round {{ m.current_round || 0 }} / {{ m.max_rounds || 0 }}
+                  测试单元 {{ m.current_round || 0 }} / {{ m.max_rounds || '不限制' }}
                   <span v-if="m.current_round">· {{ m.target }}</span>
                 </div>
                 <div class="task-item-actions">
@@ -202,7 +257,7 @@
                   ● {{ statusText }}
                 </span>
                 <span v-if="currentTask && currentTask.current_round" class="th-round">
-                  {{ currentTask.current_round }}/{{ currentTask.max_rounds || '–' }}
+                  {{ currentTask.current_round }}/{{ currentTask.max_rounds || '不限制' }}
                 </span>
                 <span
                   v-if="currentTask && currentTask.progress_summary"
@@ -235,6 +290,9 @@
           </el-tab-pane>
 
           <!-- Tab 2: 进度与资产图谱 -->
+          <el-tab-pane :label="`异步审查 (${currentTask?.shadow_reviews?.length || 0})`" name="reviews">
+            <ShadowReviews :reviews="currentTask?.shadow_reviews || []" :refresh="loadMissions" />
+          </el-tab-pane>
           <el-tab-pane label="进度与资产图谱" name="graph">
             <div class="graph-tab">
               <div class="progress-row">
@@ -248,62 +306,45 @@
                   >{{ currentTask.progress_summary }}</span>
                 </div>
                 <div v-if="currentTask" class="progress-bar">
+                  <div class="field-tip">已执行测试单元：{{ currentTask.budget_usage?.test_units ?? currentTask.current_round ?? 0 }} / {{ currentTask.max_rounds || '不限制，AI 自主结束' }}</div>
                   <el-progress
+                    v-if="currentTask.max_rounds"
                     :percentage="roundPercent"
                     :status="currentTask.running ? '' : (currentTask.status === 'completed' ? 'success' : undefined)"
                     :stroke-width="14"
                   >
-                    <span class="progress-text">Round {{ currentTask.current_round || 0 }} / {{ currentTask.max_rounds || 0 }}</span>
+                    <span class="progress-text">测试单元 {{ currentTask.budget_usage?.test_units ?? currentTask.current_round ?? 0 }} / {{ currentTask.max_rounds || 0 }}</span>
                   </el-progress>
                 </div>
                 <div v-else class="progress-empty">未选择任务</div>
+                <div v-if="currentTask" class="field-tip" style="padding:12px;line-height:2">
+                  引擎：{{ currentTask.engine || 'legacy' }} · 阶段：{{ currentTask.main_state || currentTask.status }}
+                  <br />目标请求：{{ currentTask.budget_usage?.target_requests ?? '未计量' }} · 工具调用：{{ currentTask.budget_usage?.tool_calls || 0 }}
+                  · 网络工具动作：{{ currentTask.budget_usage?.network_tool_actions || 0 }}
+                  · 准备：{{ currentTask.budget_usage?.preparation_calls || 0 }} · 模型调用：{{ currentTask.budget_usage?.model_calls || 0 }}
+                  <br />MAIN 累计 Token：{{ (currentTask.budget_usage?.tokens || 0).toLocaleString() }} / {{ currentTask.effective_config?.budgets?.tokens?.toLocaleString() ?? '不限制' }}
+                  · SHADOW：{{ (currentTask.budget_usage?.shadow_tokens || 0).toLocaleString() }}
+                  <br />已确认：{{ (currentTask.findings || []).filter(f => f.status === 'confirmed').length }}
+                  · 待验证：{{ (currentTask.findings || []).filter(f => f.status === 'uncertain').length }}
+                  · 报告：{{ currentTask.report_status || 'pending' }}
+                  <div v-for="h in currentTask.hypotheses || []" :key="h.hypothesis_id">{{ h.claim }} — {{ h.status }}</div>
+                </div>
                 <div class="graph-assets">
-                  <AssetGraph :assets="taskAssets" />
+                  <AssetGraph :assets="taskAssets" :task-id="currentTaskId" />
                 </div>
               </div>
             </div>
           </el-tab-pane>
         </el-tabs>
+        <form class="task-composer" @submit.prevent="sendInterrupt">
+          <div class="composer-heading"><span>{{ currentTask?.running ? '人工插话' : '追加指令' }}</span><span class="composer-target">{{ currentTaskId ? `任务 #${currentTaskId}` : '未选择任务' }}</span><span v-if="interruptNotice" class="composer-notice" role="status">{{ interruptNotice }}</span></div>
+          <div class="composer-input">
+            <el-input v-model="interruptText" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" :disabled="!currentTaskId" placeholder="补充测试方向或约束" aria-label="人工任务指令" />
+            <el-button type="primary" native-type="submit" :loading="interruptSending" :disabled="!currentTaskId || !interruptText.trim()"><el-icon><Promotion /></el-icon>{{ currentTask?.running ? '发送插话' : '继续并发送' }}</el-button>
+          </div>
+        </form>
       </div>
     </div>
-
-    <!-- 插话面板（统一输入：运行中=插话，已停止=继续） -->
-    <transition name="fade">
-      <div v-if="interruptVisible" class="interrupt-wrap">
-        <div class="interrupt-panel">
-          <div class="interrupt-head">
-            <span class="interrupt-title">插入需求 / 继续任务</span>
-            <el-button text circle size="small" @click="interruptVisible = false">
-              <el-icon><Close /></el-icon>
-            </el-button>
-          </div>
-          <el-input
-            v-model="interruptText"
-            type="textarea"
-            :rows="3"
-            placeholder="例如: 额外扫描 8080 端口&#10;运行中=指挥官下一轮执行；已停止=恢复任务并交指挥官"
-          />
-          <div class="interrupt-actions">
-            <el-button type="primary" size="small" :disabled="!interruptText.trim()" @click="sendInterrupt">
-              <el-icon style="margin-right: 4px"><Promotion /></el-icon>
-              发送
-            </el-button>
-          </div>
-        </div>
-      </div>
-    </transition>
-
-    <!-- 右下角气泡（可拖动，默认位置避开终端状态栏） -->
-    <el-button
-      v-if="!interruptVisible"
-      class="bubble-btn"
-      type="primary"
-      circle
-      :style="bubbleStyle"
-      @pointerdown="onBubblePointerDown"
-    >
-      <el-icon :size="22"><ChatDotRound /></el-icon>
-    </el-button>
 
     <!-- 继续任务对话框（可自定义轮次 + 追加需求） -->
     <el-dialog
@@ -319,7 +360,14 @@
       />
       <el-form label-position="top">
         <el-form-item label="本次继续执行的轮次数">
-          <el-input-number v-model="continueRounds" :min="1" :max="100" style="width: 100%" />
+          <el-radio-group v-if="currentTask?.engine === 'continuous'" v-model="continueMode" size="small" class="completion-mode" aria-label="续跑结束方式">
+            <el-radio-button value="bounded">指定上限</el-radio-button>
+            <el-radio-button value="autonomous">AI 自主结束</el-radio-button>
+          </el-radio-group>
+          <el-input-number v-if="currentTask?.engine !== 'continuous' || continueMode === 'bounded'" v-model="continueRounds" :min="1" :max="1000" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="本次续跑 Token 上限（0 不限制）">
+          <el-input-number v-model="continueTokens" :min="0" :max="16000000" :step="64000" style="width: 100%" />
         </el-form-item>
         <el-form-item label="追加需求（可选，作为插话注入下一轮）">
           <el-input
@@ -339,10 +387,11 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onActivated, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onActivated } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Terminal from '../components/Terminal.vue'
 import AssetGraph from '../components/AssetGraph.vue'
+import ShadowReviews from '../components/ShadowReviews.vue'
 import api from '../api'
 import { missionApi, projectApi, reportApi, sceneApi, taskApi } from '../api'
 import { appStore } from '../stores/app'
@@ -366,7 +415,7 @@ const doneMissions = computed(() => missions.value.filter((m) => !m.running))
 const roundPercent = computed(() => {
   const t = currentTask.value
   if (!t || !t.max_rounds) return 0
-  return Math.min(100, Math.round(((t.current_round || 0) / t.max_rounds) * 100))
+  return Math.min(100, Math.round(((t.budget_usage?.test_units ?? t.current_round ?? 0) / t.max_rounds) * 100))
 })
 
 function taskStatusText(s) {
@@ -461,8 +510,20 @@ const TEMP_PROJECT_ID = '__temp__'
 const projectOptions = ref([{ label: '🕐 临时项目（默认）', value: TEMP_PROJECT_ID }])
 const projectId = ref(TEMP_PROJECT_ID)
 const target = ref('')
+const startMode = ref('language')
+const taskInstruction = ref('')
+const completionMode = ref('bounded')
 const safetyLimit = ref(50)   // 对话式循环安全上限（防死循环兜底）
 const debateLimit = ref(3)    // 指挥官↔副官谏言回炉重试上限
+const engine = ref('continuous')
+watch(engine, value => { if (value === 'legacy') startMode.value = 'targets' })
+const shadowEnabled = ref(false)
+const targetRequestLimit = ref(0)
+const preparationLimit = ref(0)
+const tokenLimit = ref(0)
+const wallLimit = ref(0)
+const scopeHosts = ref('')
+const allowUnmeteredTools = ref(false)
 const starting = ref(false)
 
 // 任务类型（场景）——只做选择，管理在"任务场景"页面
@@ -522,9 +583,11 @@ const pendingResumeId = ref(null)
 function applyResumeTarget() {
   if (appStore.resumeTarget) {
     target.value = appStore.resumeTarget
+    startMode.value = 'targets'
     appStore.resumeTarget = ''
   } else if (route.query.target) {
     target.value = String(route.query.target)
+    startMode.value = 'targets'
   }
   if (appStore.resumeTaskId) {
     pendingResumeId.value = appStore.resumeTaskId
@@ -542,33 +605,47 @@ const canContinue = computed(
 )
 
 function startMissionPayload(extra = {}) {
-  const t = target.value.trim()
+  const targets = target.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean)
+  const t = targets[0] || ''
   const pid = projectId.value === TEMP_PROJECT_ID || projectId.value === '__new__'
     ? null
     : Number(projectId.value)
   const now = new Date().toLocaleTimeString('zh-CN', { hour12: false })
   return {
-    target: t,
-    max_rounds: Math.max(1, Math.floor(safetyLimit.value || 50)),
+    target: startMode.value === 'targets' ? t : '',
+    targets: startMode.value === 'targets' ? targets : null,
+    start_mode: extra.resume_task_id ? undefined : startMode.value,
+    max_rounds: engine.value === 'continuous' && completionMode.value === 'autonomous' ? 0 : Math.max(1, Math.floor(safetyLimit.value || 50)),
+    requirement: taskInstruction.value.trim(),
     project_id: pid,
     scene_id: sceneId.value || null,
     debate_limit: Math.max(0, Math.floor(debateLimit.value ?? 3)),
-    task_title: extra.resume_task_id ? `${t}（续 #${extra.resume_task_id}） ${now}` : `${t} (${now})`,
+    engine: extra.resume_task_id ? undefined : engine.value,
+    shadow_review: extra.resume_task_id ? undefined : (shadowEnabled.value ? 'async' : 'off'),
+    budgets: extra.resume_task_id ? { tokens: tokenLimit.value } : engine.value === 'legacy' ? undefined : {
+      preparation_calls: preparationLimit.value,
+      ...(tokenLimit.value ? { tokens: tokenLimit.value } : {}),
+      ...(targetRequestLimit.value ? { target_requests: targetRequestLimit.value } : {}),
+      ...(wallLimit.value ? { wall_seconds: wallLimit.value } : {}),
+      scope_hosts: scopeHosts.value.split(/[,\n]/).map(s => s.trim()).filter(Boolean),
+      allow_unmetered_tools: allowUnmeteredTools.value,
+    },
+    task_title: extra.resume_task_id ? `${t}（续 #${extra.resume_task_id}） ${now}` : startMode.value === 'language' ? taskInstruction.value.trim().slice(0, 80) : `${t}${targets.length > 1 ? ` 等 ${targets.length} 个目标` : ''} (${now})`,
     ...extra,
   }
 }
 
 async function handleStart() {
   const t = target.value.trim()
-  if (!t) {
-    ElMessage.warning('请输入目标 IP / URL')
+  if (startMode.value === 'language' ? !taskInstruction.value.trim() : !t) {
+    ElMessage.warning(startMode.value === 'language' ? '请输入任务描述' : '请输入任务目标，每行一个')
     return
   }
   starting.value = true
   try {
     const extra = pendingResumeId.value ? { resume_task_id: pendingResumeId.value } : {}
     if (extra.resume_task_id && appStore.resumeRequirement) {
-      extra.requirement = appStore.resumeRequirement
+      extra.requirement = [appStore.resumeRequirement, taskInstruction.value.trim()].filter(Boolean).join('\n')
     }
     const isResume = !!extra.resume_task_id
     const res = await missionApi.start(startMissionPayload(extra))
@@ -584,7 +661,7 @@ async function handleStart() {
     await loadMissions()
     ElMessage.success(isResume ? '任务已启动，将延续历史会话上下文' : '任务已启动')
   } catch (e) {
-    /* 拦截器已提示 */
+    ElMessage.error(e?.response?.data?.detail || e?.message || '任务启动失败')
   } finally {
     starting.value = false
   }
@@ -593,11 +670,15 @@ async function handleStart() {
 // 继续任务：携带上次任务上下文，可自定义轮次与追加需求（作为插话注入）
 const continueVisible = ref(false)
 const continueRounds = ref(3)
+const continueMode = ref('bounded')
+const continueTokens = ref(0)
 const continueReq = ref('')
 
 function openContinue() {
+  continueMode.value = currentTask.value?.engine === 'continuous' && currentTask.value?.max_rounds === 0 ? 'autonomous' : 'bounded'
   continueRounds.value = Math.max(1, Math.floor(safetyLimit.value || 50))
   continueReq.value = ''
+  continueTokens.value = 0
   continueVisible.value = true
 }
 
@@ -607,10 +688,11 @@ async function doContinue() {
   if (!lastTaskId || (cur && cur.running)) return
   starting.value = true
   try {
-    const rounds = Math.max(1, Math.floor(continueRounds.value || 1))
+    const rounds = cur?.engine === 'continuous' && continueMode.value === 'autonomous' ? 0 : Math.max(1, Math.floor(continueRounds.value || 1))
     const content = continueReq.value.trim() || '请继续上次任务'
     // 统一机制：已停止任务输入 = 继续（恢复+追加需求）
-    const res = await missionApi.taskInput(lastTaskId, content, rounds)
+    const res = await missionApi.taskInput(lastTaskId, content, rounds,
+      { tokens: continueTokens.value })
     continueVisible.value = false
     if (res.data.task) {
       appStore.updateMission(res.data.task)
@@ -709,13 +791,18 @@ function onMission(payload) {
     }
   }
   // 完成/失败/停止通知（任意任务，不限于当前聚焦）
+  if (!Object.prototype.hasOwnProperty.call(payload, 'running')) return
   const wasRunning = oldRunning !== null ? oldRunning : appStore.mission.running
-  if (wasRunning && payload.status === 'completed') {
+  if (wasRunning && !payload.running && payload.status === 'completed') {
     ElNotification({ title: '✅ 任务完成', message: `任务 #${payload.task_id} ${payload.target || ''} 已完成，可查看报告`, type: 'success', duration: 8000 })
-  } else if (wasRunning && payload.status === 'failed') {
+  } else if (wasRunning && !payload.running && payload.status === 'failed') {
     ElNotification({ title: '❌ 任务失败', message: `任务 #${payload.task_id} ${payload.last_error || ''}`, type: 'error', duration: 10000 })
-  } else if (wasRunning && payload.status === 'idle') {
-    ElNotification({ title: '⏹ 任务已停止', message: `任务 #${payload.task_id} ${payload.target || ''} 已停止`, type: 'warning', duration: 6000 })
+  } else if (wasRunning && !payload.running && ['idle', 'stopped'].includes(payload.status)) {
+    if (payload.stop_reason?.kind === 'budget') {
+      ElNotification({ title: '达到手动设置的限制', message: payload.stop_reason.message, type: 'warning', duration: 12000 })
+    } else {
+      ElNotification({ title: '⏹ 任务已停止', message: `任务 #${payload.task_id} ${payload.target || ''} 已停止`, type: 'warning', duration: 6000 })
+    }
   }
   // 更新全局最近状态（Dashboard 用）
   appStore.updateMission(payload)
@@ -726,8 +813,9 @@ function onMission(payload) {
     else if (payload.running) statusText.value = '● LIVE'
     else if (payload.status === 'completed') statusText.value = 'COMPLETED'
     else if (payload.status === 'failed') statusText.value = 'FAILED'
+    else if (payload.stop_reason?.kind === 'budget') statusText.value = 'LIMIT REACHED'
     else statusText.value = 'IDLE'
-    if (!payload.running && (payload.status === 'completed' || payload.status === 'failed')) {
+    if (!payload.running && ['completed', 'failed', 'stopped'].includes(payload.status)) {
       loadTaskAssets()
     }
   }
@@ -743,105 +831,41 @@ function clearTerminal() {
 }
 
 // ---------- 插话 ----------
-const interruptVisible = ref(false)
-const interruptText = ref('')
-
-// 气泡拖拽（可随意移动，位置持久化到 localStorage）
-const bubbleLeft = ref(null)
-const bubbleTop = ref(null)
-let dragState = null
-
-function initBubblePos() {
-  try {
-    const saved = localStorage.getItem('autopt-bubble-pos')
-    if (saved) {
-      const p = JSON.parse(saved)
-      if (typeof p.left === 'number' && typeof p.top === 'number') {
-        bubbleLeft.value = p.left
-        bubbleTop.value = p.top
-      }
-    }
-  } catch (e) {
-    /* ignore */
-  }
-}
-
-const bubbleStyle = computed(() => {
-  if (bubbleLeft.value != null && bubbleTop.value != null) {
-    return { left: `${bubbleLeft.value}px`, top: `${bubbleTop.value}px`, right: 'auto', bottom: 'auto' }
-  }
-  return {}
-})
-
-function onBubblePointerDown(e) {
-  const rect = e.currentTarget.getBoundingClientRect()
-  dragState = {
-    startX: e.clientX,
-    startY: e.clientY,
-    moved: false,
-    baseLeft: bubbleLeft.value != null ? bubbleLeft.value : rect.left,
-    baseTop: bubbleTop.value != null ? bubbleTop.value : rect.top,
-  }
-  window.addEventListener('pointermove', onBubblePointerMove)
-  window.addEventListener('pointerup', onBubblePointerUp)
-}
-
-function onBubblePointerMove(e) {
-  if (!dragState) return
-  const dx = e.clientX - dragState.startX
-  const dy = e.clientY - dragState.startY
-  if (Math.abs(dx) + Math.abs(dy) > 4) dragState.moved = true
-  if (dragState.moved) {
-    bubbleLeft.value = Math.max(0, dragState.baseLeft + dx)
-    bubbleTop.value = Math.max(0, dragState.baseTop + dy)
-  }
-}
-
-function onBubblePointerUp() {
-  window.removeEventListener('pointermove', onBubblePointerMove)
-  window.removeEventListener('pointerup', onBubblePointerUp)
-  if (!dragState) return
-  if (!dragState.moved) {
-    // 视为点击：打开插话面板
-    interruptVisible.value = true
-  } else {
-    try {
-      localStorage.setItem(
-        'autopt-bubble-pos',
-        JSON.stringify({ left: bubbleLeft.value, top: bubbleTop.value })
-      )
-    } catch (e) {
-      /* ignore */
-    }
-  }
-  dragState = null
-}
+const interruptDrafts = ref({})
+const interruptText = computed({ get: () => interruptDrafts.value[currentTaskId.value] || '', set: value => { interruptDrafts.value[currentTaskId.value] = value } })
+const interruptSending = ref(false)
+const interruptNotice = ref('')
+watch(currentTaskId, () => { interruptNotice.value = '' })
 
 async function sendInterrupt() {
   const text = interruptText.value.trim()
-  if (!text) return
+  if (!text || interruptSending.value) return
   const tid = currentTaskId.value
   if (!tid) {
     ElMessage.warning('请先选择任务（运行中插话 / 已停止则视为继续）')
     return
   }
+  interruptSending.value = true
   try {
     const res = await missionApi.taskInput(tid, text)
-    interruptText.value = ''
-    interruptVisible.value = false
+    if ((interruptDrafts.value[tid] || '').trim() === text) interruptDrafts.value[tid] = ''
+    if (currentTaskId.value === tid) interruptNotice.value = '已提交'
     if (res.data.mode === 'continue' && res.data.task) {
       // 已停止 → 自动继续
       appStore.updateMission(res.data.task)
-      if (res.data.task.task_id) {
+      onMission(res.data.task)
+      if (res.data.task.task_id && currentTaskId.value === tid) {
         currentTaskId.value = res.data.task.task_id
         appStore.currentTaskId = res.data.task.task_id
       }
-      ElMessage.success('任务已继续，需求将交指挥官处理')
+      ElMessage.success('任务已继续，需求将在下一检查点处理')
     } else {
-      ElMessage.success('已插入需求，指挥官下一轮将执行')
+      ElMessage.success('已插入需求，主线将在下一检查点读取')
     }
   } catch (e) {
     /* 拦截器已提示 */
+  } finally {
+    interruptSending.value = false
   }
 }
 
@@ -872,11 +896,11 @@ watch(
 // 切到"进度与资产图谱"tab 时刷新资产（任务运行中资产持续累积）
 watch(activeRightTab, (v) => {
   if (v === 'graph') loadTaskAssets()
+  if (v === 'reviews') loadMissions()
 })
 
 onMounted(async () => {
   await Promise.all([loadProjects(), loadScenes(), loadMissions()])
-  initBubblePos()
 })
 
 // keep-alive 下从历史会话"恢复"跳转过来时，激活时预填目标/续跑上下文并刷新任务列表
@@ -887,6 +911,18 @@ onActivated(() => {
 </script>
 
 <style scoped>
+.right-tabs :deep(#pane-reviews) { display: block; overflow-y: auto; }
+.task-composer { padding: 12px; border-top: 1px solid var(--el-border-color-light); flex-shrink: 0; }
+.completion-mode { margin-bottom: 8px; display: flex; flex-wrap: nowrap; }
+.unit-limit-field { grid-column: 1 / -1; }
+.scope-section { margin: 10px 0; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
+.scope-section strong { display: block; color: var(--el-text-color-primary); margin-bottom: 4px; }
+.composer-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 13px; margin-bottom: 8px; }
+.composer-target { color: var(--el-text-color-secondary); font-size: 12px; }
+.composer-notice { margin-left: auto; font-size: 12px; color: var(--el-color-success); }
+.composer-input { display: flex; align-items: flex-end; gap: 10px; }
+.composer-input .el-textarea { flex: 1; min-width: 0; }
+@media (max-width: 600px) { .composer-input { flex-wrap: wrap; } .composer-input .el-textarea { flex-basis: 100%; } .composer-input .el-button { margin-left: auto; } }
 .mission-view {
   display: flex;
   flex-direction: column;
@@ -1332,63 +1368,13 @@ onActivated(() => {
   white-space: nowrap;
 }
 
-/* 插话面板 */
-.interrupt-wrap {
-  position: fixed;
-  bottom: 24px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(640px, calc(100% - 48px));
-  z-index: 2000;
-}
-.interrupt-panel {
-  background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-light);
-  border-radius: 12px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.interrupt-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.interrupt-title {
-  font-size: 13px;
-  font-weight: 700;
-}
-.interrupt-actions {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.bubble-btn {
-  position: fixed;
-  /* 默认位置: 上移避开终端状态栏的"实时推送"文字 */
-  bottom: 80px;
-  right: 20px;
-  width: 56px;
-  height: 56px;
-  z-index: 2000;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
-  cursor: grab;
-  touch-action: none;
-  user-select: none;
-}
-.bubble-btn:active {
-  cursor: grabbing;
-}
-
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.2s ease;
-}
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
+@media (max-width: 900px) {
+  .mission-main { flex-direction: column; overflow-y: auto; }
+  .control-card { width: 100%; max-height: 320px; }
+  .terminal-wrap { flex: 1 0 560px; min-height: 560px; }
+  .terminal-header, .th-left, .th-right { flex-wrap: wrap; }
+  .th-sub { display: none; }
+  .th-progress { max-width: 180px; }
 }
 
 @keyframes pulse {

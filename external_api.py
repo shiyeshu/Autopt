@@ -8,6 +8,7 @@
 # 在需要复用 server 内部函数处使用函数内惰性 import（请求期 server 已加载完）。
 # ============================================================
 import collections
+import json
 import os
 import re
 import threading
@@ -136,9 +137,13 @@ def _mission_status(task_id: int) -> dict | None:
         status = "failed"
     else:
         status = t.get("status") or "idle"
+    contract = json.loads(t.get('task_contract_json') or '{}')
     return {
         "task_id": task_id,
         "target": t.get("target") or "",
+        "targets": contract.get('targets', [t.get('target')]),
+        "start_mode": contract.get('start_mode', 'targets'),
+        "scope": {key: contract.get(key, []) for key in ('scope_hosts', 'scope_roots', 'excluded_hosts')},
         "title": t.get("title") or "",
         "status": status,
         "current_round": int(t.get("current_round") or 0),
@@ -212,16 +217,19 @@ def _log_tail(task_id: int, chars: int = 2000) -> str:
 # 请求体模型
 # ============================================================
 class MissionStartReq(BaseModel):
-    target: str
-    max_rounds: int = 50          # 安全上限（外部强制 <=200）
+    target: str = ''
+    targets: list[str] | None = None
+    start_mode: str | None = None
+    max_rounds: int = 50          # 0 = autonomous; positive allowance <= 200.
     requirement: str = ""         # 启动时注入的用户需求
     scene_id: int | None = None   # 场景（企业自测/SRC/攻防/CTF/自定义）
     debate_limit: int = 3
     project_name: str = ""        # 按名归属项目（不存在自动创建）
     task_title: str = ""
     wait_ms: int = 0              # >0 时同步等待至完成/失败/停止或超时
-    engine: str = "legacy"
+    engine: str = "continuous"
     shadow_review: str = "off"
+    budgets: dict | None = None
 
 
 class MissionInputReq(BaseModel):
@@ -239,7 +247,7 @@ class ConsultReq(BaseModel):
 @router.get("/health")
 def health():
     """连通性检查（无需 API Key）。"""
-    return {"ok": True, "app": "AutoPT", "api": "v1", "version": "2.0"}
+    return {"ok": True, "app": "AutoPT", "api": "v1", "version": "2.1.5"}
 
 
 @router.post("/missions", status_code=202)
@@ -247,16 +255,17 @@ def start_mission(req: MissionStartReq, _rec: dict = Depends(require_scope("miss
     """提交渗透测试任务（异步）。返回 task_id，调用方轮询状态直至完成。"""
     from server import mission_manager  # 惰性导入
     target = (req.target or "").strip()
-    if not target:
-        raise HTTPException(status_code=400, detail="目标(target)不能为空")
-    max_rounds = int(req.max_rounds or 50)
-    max_rounds = max(1, min(max_rounds, 200))  # 外部调用硬上限
+    max_rounds = int(req.max_rounds)
+    if not 0 <= max_rounds <= 200:
+        raise HTTPException(status_code=400, detail="测试单元须为 0..200，0 表示 AI 自主结束")
     project_id = None
     if (req.project_name or "").strip():
         project_id = db.get_or_create_project(req.project_name.strip())
     try:
         result = mission_manager.start(
             target=target,
+            targets=req.targets,
+            start_mode=req.start_mode,
             max_rounds=max_rounds,
             project_id=project_id,
             task_title=(req.task_title or "").strip() or target,
@@ -265,6 +274,7 @@ def start_mission(req: MissionStartReq, _rec: dict = Depends(require_scope("miss
             debate_limit=int(req.debate_limit or 3),
             engine=req.engine,
             shadow_review=req.shadow_review,
+            budgets=req.budgets,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

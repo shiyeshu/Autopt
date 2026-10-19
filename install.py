@@ -17,12 +17,13 @@ install.py — AutoPT 首次安装向导
 import os
 import subprocess
 import sys
-import venv
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 VENV_DIR = PROJECT_ROOT / "venv"
-REQUIREMENTS = PROJECT_ROOT / "requirements.txt"
+REQUIREMENTS = PROJECT_ROOT / "requirements.lock.txt"
+if not REQUIREMENTS.is_file():
+    REQUIREMENTS = PROJECT_ROOT / "requirements.txt"
 
 # 提示样式
 GREEN = "\033[92m"
@@ -50,14 +51,15 @@ def warn(msg: str):
 
 def ask(prompt: str, default: str = "", secret: bool = False) -> str:
     """交互式输入；secret=True 时不回显（Windows 简易处理）。"""
+    if not sys.stdin.isatty():
+        return default
+    if secret:
+        import getpass
+        return getpass.getpass(f"{prompt}: ").strip() or default
     suffix = f" [{default}]" if default else ""
     val = input(f"{prompt}{suffix}: ").strip()
     if not val and default:
         return default
-    if secret:
-        # Windows 下用 getpass 回显处理
-        import getpass
-        val = getpass.getpass(f"{prompt}: ").strip()
     return val
 
 
@@ -145,7 +147,7 @@ def setup_venv(python: str) -> str:
             ok(f"虚拟环境已存在: {VENV_DIR}")
             return str(py)
     info(f"创建虚拟环境: {VENV_DIR} (使用 {python})")
-    venv.EnvBuilder(with_pip=True).create(str(VENV_DIR))
+    subprocess.run([python, "-m", "venv", str(VENV_DIR)], check=True)
     py = VENV_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     ok("虚拟环境创建完成")
     return str(py)
@@ -153,7 +155,10 @@ def setup_venv(python: str) -> str:
 
 def install_deps(py: str):
     """安装 requirements.txt 依赖（已装则快速跳过）。"""
-    info("安装依赖 (requirements.txt)...")
+    if os.environ.get("AUTOPT_BUNDLED_RUNTIME") == "1":
+        ok("便携运行时已包含已验证依赖，无需联网安装")
+        return
+    info(f"安装依赖 ({REQUIREMENTS.name})...")
     r = subprocess.run(
         [py, "-m", "pip", "install", "-r", str(REQUIREMENTS)],
     )
@@ -203,20 +208,15 @@ def guide_config(py: str):
         return
     base_url = ask("Base URL", "https://api.deepseek.com/v1")
     model = ask("全局模型", "deepseek-v4-flash")
-    auth_pwd = ask("admin 密码（至少 6 位，默认 admin123）", "admin123")
+    auth_pwd = ask("admin 密码（至少 12 位；留空自动生成到 data/initial-admin-password.txt）", secret=True)
+    while auth_pwd and len(auth_pwd) < 12:
+        auth_pwd = ask("密码至少 12 位（留空自动生成）", secret=True)
 
-    def _quote(v: str) -> str:
-        return v.replace("\\", "\\\\").replace("'", "\\'")
-
-    code = (
-        "import database as db;"
-        f"db.set_setting('OPENAI_API_KEY', '{_quote(api_key)}');"
-        f"db.set_setting('OPENAI_BASE_URL', '{_quote(base_url)}');"
-        f"db.set_setting('OPENAI_MODEL', '{_quote(model)}');"
-        f"db.set_setting('AUTH_PASSWORD', '{_quote(auth_pwd)}');"
-        "print('CONFIG SAVED')"
-    )
-    r = subprocess.run([py, "-c", code], cwd=str(PROJECT_ROOT))
+    import json
+    updates = {"OPENAI_API_KEY": api_key, "OPENAI_BASE_URL": base_url,
+               "OPENAI_MODEL": model, "AUTH_PASSWORD": auth_pwd}
+    code = "import sys,json,database as db; updates=json.load(sys.stdin); [db.set_setting(k,v) for k,v in updates.items()]; print('CONFIG SAVED')"
+    r = subprocess.run([py, "-c", code], input=json.dumps(updates), text=True, cwd=str(PROJECT_ROOT))
     if r.returncode == 0:
         ok("配置已保存到数据库")
     else:
@@ -255,7 +255,7 @@ def main():
     log("启动方式：", BOLD)
     log("  Windows:  start.bat   或   venv\\Scripts\\python.exe server.py")
     log("  Linux/mac: venv/bin/python server.py")
-    log("默认账号: admin / 你设置的密码（默认 admin123）")
+    log("账号: admin；密码为安装时设置的值，未设置时见 data/initial-admin-password.txt")
     log("首次登录后建议在【系统设置】中完善模型合金配置。\n")
 
 

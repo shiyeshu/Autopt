@@ -451,7 +451,8 @@ def create_llm(role: str, temperature: float = 0.1):
         openai_api_key=api_key,
         openai_api_base=base_url,
         timeout=60,
-        max_retries=2,
+        stream_usage=True,
+        max_retries=0 if role in {"MAIN", "SHADOW"} else 2,
     )
 
 
@@ -728,12 +729,9 @@ def _stream_llm(llm_with_tools, messages, role_display):
                     longer = max(len(a), len(b), 1)
                     if longer >= 8 and common / longer > 0.6:
                         is_similar = True
-                if not is_similar:
-                    if len(line) > STREAM_LINE_MAX:
-                        write_ui_log(f"[REPLY] 💬 {role_display} 返回: {line[:STREAM_LINE_MAX]}")
-                        write_ui_log(f"[REPLY] ... {line[STREAM_LINE_MAX:STREAM_LINE_MAX * 2]}")
-                    else:
-                        write_ui_log(f"[REPLY] 💬 {role_display} 返回: {line}")
+                if not is_similar or role_display == "MAIN":
+                    for offset in range(0, len(line), STREAM_LINE_MAX):
+                        write_ui_log(f"[REPLY] 💬 {role_display} 返回: {line[offset:offset + STREAM_LINE_MAX]}")
                     _last_flushed_content = line
             pending_content = ""
 
@@ -755,7 +753,7 @@ def _stream_llm(llm_with_tools, messages, role_display):
 
         # 提取 content（回答文本）
         c = getattr(chunk, "content", None)
-        if isinstance(c, str) and c.strip():
+        if isinstance(c, str) and c:
             pending_content += c
 
         # 聚合 chunk（content 自动拼接，tool_calls 由 langchain 内部合并）
@@ -784,12 +782,13 @@ def _stream_llm(llm_with_tools, messages, role_display):
             content=final_response.content or "",
             tool_calls=list(final_response.tool_calls or []),
             additional_kwargs=dict(final_response.additional_kwargs or {}),
+            usage_metadata=getattr(final_response, "usage_metadata", None),
         )
 
     return final_response
 
 
-def _invoke_llm(llm_with_tools, messages, role_display):
+def _invoke_llm(llm_with_tools, messages, role_display, before_fallback_call=None):
     """
     优先流式调用；流式失败自动回退到非流式 invoke，保证稳定性。
     返回: (response, streamed_content)
@@ -799,7 +798,11 @@ def _invoke_llm(llm_with_tools, messages, role_display):
         resp = _stream_llm(llm_with_tools, messages, role_display)
         return resp, True
     except Exception as e:
+        if role_display == "MAIN" and getattr(e, "status_code", None) not in {400, 405, 501}:
+            raise
         write_ui_log(f"[WARN] ⚠️ {role_display} 流式调用失败({str(e)[:120]})，回退到非流式")
+        if before_fallback_call:
+            before_fallback_call()
         return llm_with_tools.invoke(messages), False
 
 
@@ -830,13 +833,16 @@ def _log_tool_evidence(tool_name: str, tool_args: dict, output: str):
         pass
 
 
-def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, skill_mode: str = "none"):
+def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, skill_mode: str = "none",
+                        session_messages=None, before_model_call=None, after_model_call=None,
+                        user_requirements_snapshot=None, refresh_user_context=None):
+    from runtime_limits import BudgetExhausted
     role_display = get_role_display_name(role_name)
     write_ui_log(f"[AGENT] 🎯 {role_display} 已接管任务，开始分析...")
 
     # ========== 模块1/10: RAG + Skill 上下文注入 ==========
     try:
-        ctx = build_context_injections(
+        ctx = "" if role_name == "MAIN" else build_context_injections(
             target=CURRENT_TARGET,
             mission_history=CURRENT_HISTORY,
             skill_mode=skill_mode,
@@ -859,7 +865,7 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, s
         # 加载 agent_manager 为该角色配置的工具（若存在）
         try:
             from agent_manager import agent_manager as _am
-            cfg_tools = _am.get_tools_for(role_name.lower())
+            cfg_tools = [] if role_name == "MAIN" else _am.get_tools_for(role_name.lower())
             if cfg_tools:
                 all_tools = {t.name: t for t in tools}
                 # 内置工具补充（P0-3: 网络类内置工具已移除，统一走 curl/httpx 命令执行通道）
@@ -887,7 +893,7 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, s
         try:
             from tool_cache import tool_cache as _tc
             hints = []
-            for t in tools:
+            for t in ([] if role_name == "MAIN" else tools):
                 h = _tc.build_tool_hint(t)
                 if h:
                     hints.append(h)
@@ -899,9 +905,36 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, s
         llm_with_tools = llm
         tool_map = {}
 
-    messages = [SystemMessage(content=system_text), HumanMessage(content=user_text)]
+    messages = session_messages if session_messages is not None else []
+    if not messages:
+        messages.append(SystemMessage(content=system_text))
+    else:
+        messages[0] = SystemMessage(content=system_text)
+    messages.append(HumanMessage(content=user_text))
     streamed = True  # 默认视为已流式输出（循环异常退出时不重复记录）
     last_output = ""  # bug1修复: 记录上一轮 content，检测重复输出
+
+    seen_requirements = user_requirements_snapshot
+
+    def inject_user_updates(pending_tool_calls=None):
+        nonlocal seen_requirements
+        if role_name != "MAIN" or seen_requirements is None:
+            return False
+        latest = load_user_requirements()
+        if not latest or latest == seen_requirements:
+            return False
+        added = latest[len(seen_requirements):].strip() if latest.startswith(seen_requirements) else latest
+        seen_requirements = latest
+        if not added:
+            return False
+        for pending in pending_tool_calls or []:
+            messages.append(ToolMessage(content='{"status":"not_executed","reason":"user_instruction_updated"}', tool_call_id=pending["id"]))
+        context = ''
+        if refresh_user_context:
+            context = '\n当前有效任务范围（替代此前范围信息）：' + json.dumps(refresh_user_context(), ensure_ascii=False)
+        messages.append(HumanMessage(content="用户新增指令（在当前检查点读取，请优先调整后续计划；任务授权范围以更新后的契约为准）：\n" + added + context))
+        write_ui_log("[USER] MAIN 已读取新增插话，将据此调整后续操作")
+        return True
 
     for step in range(max_steps):
         # --- 架构4: 停止检查 ---
@@ -910,11 +943,17 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, s
             return "SYSTEM: 任务已被用户停止。"
 
         try:
+            inject_user_updates()
             # --- 问题1修复: 调用前状态日志（证明程序在运行） ---
             write_ui_log(f"[AGENT] ⏳ {role_display} 正在调用模型 API（流式），请稍候...")
             _t0 = time.time()
+            if before_model_call:
+                before_model_call()
             # 流式调用：思考/回答实时滚动输出，同时聚合完整响应
-            response, streamed = _invoke_llm(llm_with_tools, messages, role_display)
+            response, streamed = _invoke_llm(llm_with_tools, messages, role_display,
+                **({"before_fallback_call": before_model_call} if before_model_call else {}))
+            if after_model_call:
+                after_model_call(response)
             _elapsed = time.time() - _t0
             # (优化) 不打印"响应完成"，只保留开始行为，减少噪音
             messages.append(response)
@@ -949,11 +988,19 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, s
                 last_output = cur_text
 
             # 问题2修复: 记录 LLM 具体返回内容（最终回答）
-            if not has_tool_calls:
+            if not has_tool_calls or (role_name == "MAIN" and response_content):
                 # 流式已输出则不再重复；仅非流式回退时补充记录
                 if not streamed and response_content and response_content.strip():
-                    write_ui_log(f"[REPLY] 💬 {role_display} 返回: {_encode_stream_text(str(response_content))[:500]}")
-                return response_content
+                    encoded = _encode_stream_text(str(response_content))
+                    for offset in range(0, len(encoded), STREAM_LINE_MAX):
+                        write_ui_log(f"[REPLY] 💬 {role_display} 返回: {encoded[offset:offset + STREAM_LINE_MAX]}")
+                if not has_tool_calls:
+                    if inject_user_updates():
+                        continue
+                    return response_content
+
+            if tool_calls and inject_user_updates(tool_calls):
+                continue
 
             for tool_call in tool_calls:
                 tool_name = tool_call["name"]
@@ -966,7 +1013,15 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, s
                     write_ui_log(f"[SKILL] 📖 {role_display} 读取技能详细内容: {detail}")
 
                 if tool_name in tool_map:
-                    tool_output = tool_map[tool_name].invoke(tool_args)
+                    try:
+                        tool_output = tool_map[tool_name].invoke(tool_args)
+                    except BudgetExhausted as limit:
+                        for pending in tool_calls[tool_calls.index(tool_call):]:
+                            messages.append(ToolMessage(content=json.dumps({"status": "budget_exhausted", "budget": limit.key,
+                                "executed": False}), tool_call_id=pending["id"]))
+                        raise
+                    except Exception as tool_exc:
+                        tool_output = json.dumps({"status": "tool_error", "error": str(tool_exc)[:500]}, ensure_ascii=False)
                 else:
                     tool_output = f"Error: Tool {tool_name} not found."
 
@@ -978,25 +1033,52 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, s
                 _log_tool_evidence(tool_name, tool_args, out_str)
 
                 # 资产提取来源: 记录工具真实输出（任务引擎每轮结束据此提取资产）
-                record_tool_result(tool_name, tool_args, out_str)
+                if role_name != "MAIN" or session_messages is None:
+                    record_tool_result(tool_name, tool_args, out_str)
 
                 # 模块8: 记录工具调用到缓存（供后续 LLM 参考成功参数）
                 try:
                     from tool_cache import tool_cache as _tc
-                    _tc.increment_usage(tool_name)
-                    _tc.record_call(tool_name, tool_args, summary[:200])
+                    if role_name != "MAIN":
+                        _tc.increment_usage(tool_name)
+                        _tc.record_call(tool_name, tool_args, summary[:200])
                 except Exception:
                     pass
 
                 messages.append(ToolMessage(content=out_str, tool_call_id=tool_id))
+                if role_name == "MAIN" and tool_name == "complete_unit":
+                    completed = json.loads(out_str)
+                    if isinstance(completed.get("unit_decision"), dict):
+                        value = completed["unit_decision"]
+                        for pending in tool_calls[tool_calls.index(tool_call) + 1:]:
+                            messages.append(ToolMessage(content='{"status":"not_executed","reason":"unit_completed"}', tool_call_id=pending["id"]))
+                        if inject_user_updates():
+                            break
+                        write_ui_log("[MAIN] 单元结论：" + str(value.get("reason", "")))
+                        write_ui_log("[MAIN] 下一步：" + str(value.get("next_intent", "")))
+                        return json.dumps(value, ensure_ascii=False)
 
+        except BudgetExhausted:
+            raise
         except Exception as e:
             write_ui_log(f"[ERROR] ❌ {role_display} 执行出错: {str(e)}")
             write_core_log(f"[ERROR] {role_display} 执行出错: {str(e)}")
+            if isinstance(e, PermissionError):
+                return f"SYSTEM: {str(e)}"
+            if role_name == "MAIN":
+                return f"SYSTEM ERROR: 模型或执行连接失败: {str(e)[:500]}"
             if step == max_steps - 1:
                 return f"SYSTEM ERROR: {str(e)}"
             # P2: 简单指数退避后重试
             time.sleep(min(2 ** (step + 1), 8))
+
+    # MAIN's per-unit batch boundary yields to the scheduler. It is not a
+    # mission-wide resource limit and must never tell the model to stop testing.
+    if role_name == "MAIN" and session_messages is not None and isinstance(messages[-1], ToolMessage):
+        return json.dumps({"decision": "continue", "unit_yield": True,
+            "reason": "当前测试单元的调用批次结束，工具结果与会话已保存；任务继续执行后续测试单元。",
+            "next_intent": "沿用现有证据、假设和工具结果，继续尚未完成的目标验证。",
+            "hypothesis_updates": [], "findings": []}, ensure_ascii=False)
 
     # A tool observation is not the agent's final answer. Reserve one final,
     # tool-free model call so a bounded tool loop can still hand off its result.
@@ -1004,14 +1086,21 @@ def execute_agent_logic(role_name, tools, system_text, user_text, max_steps=5, s
         if mission_control.stopped:
             return "SYSTEM: 任务已被用户停止。"
         try:
+            if before_model_call:
+                before_model_call()
             response, _ = _invoke_llm(llm, messages + [HumanMessage(content=(
-                "本轮工具调用预算已耗尽。不要再调用工具；根据已获得的工具结果，"
+                "当前角色的调用批次结束。不要再调用工具；根据已获得的工具结果，"
                 "立即按原系统提示的最终输出契约回答。若要求 JSON，只输出该 JSON；"
                 "未完成或无法验证的事项必须说明，不得把工具输出直接当作最终结论。"
-            ))], role_display)
+            ))], role_display, **({"before_fallback_call": before_model_call} if before_model_call else {}))
+            if after_model_call:
+                after_model_call(response)
             if getattr(response, "tool_calls", None):
                 return "SYSTEM ERROR: 工具预算耗尽后未返回最终结论"
+            messages.append(response)
             return str(getattr(response, "content", response) or "")
+        except BudgetExhausted:
+            raise
         except Exception as exc:
             return f"SYSTEM ERROR: 最终结论生成失败: {exc}"
 
@@ -1767,6 +1856,12 @@ def inspector_node(state: PenTestState) -> PenTestState:
 
 
 def html_reporter_node(state: PenTestState) -> PenTestState:
+    if state.get("task_id"):
+        from mission_report import generate_report
+        md_path = state.get("report_md_path") or config.REPORT_FILE_PATH
+        html_path = state.get("report_html_path") or str(Path(md_path).with_suffix(".html"))
+        generate_report(int(state["task_id"]), md_path, html_path)
+        return {**state, "final_html": "报告已由证据快照生成", "report_md_path": md_path, "report_html_path": html_path}
     cfg = agents_config["html_reporter"]
     task = tasks_config["html_reporting_task"]
 

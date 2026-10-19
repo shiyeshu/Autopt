@@ -41,11 +41,21 @@ DATABASE_PATH = DATA_DIR / "agents.db"
 
 # 内置角色提示词版本：递增后，启动同步会把低于该版本的 built-in 行刷新为
 # BUILTIN_AGENT_PROMPTS 内容（用户已编辑过的高版本行与自定义角色不受影响）
-PROMPT_VERSION = 10
+PROMPT_VERSION = 11
 
 # 内置角色提示词（代码即权威源；写入 agents 表供运行读取与 UI 编辑，
 # 不再依赖 config/agents.yaml）
 BUILTIN_AGENT_PROMPTS = {
+    "main": {
+        "role": "连续主线 (MAIN)",
+        "goal": "在任务范围和预算内连续完成观察、假设、验证与转向。目标事实必须引用真实证据。",
+        "backstory": "使用本机能力目录和结构化工具；准备不占测试单元；报告由系统统一生成。公开接口、缺响应头和平台故障不能直接作为漏洞。",
+    },
+    "shadow": {
+        "role": "异步审查 (SHADOW)",
+        "goal": "只读事件快照，检查证据、覆盖和结论，不执行目标工具，不阻塞主线。",
+        "backstory": "输出有证据引用的结构化建议；不以角色争论替代局部验证。",
+    },
     "strategist": {
         "role": "渗透任务指挥官 (The Strategist)",
         "goal": "基于全局战况（历史摘要、近期轮次与 mission.log 证据）制定**每轮唯一**的下一步攻击动作（单一 Next Step）。每轮只推进一个可验证的闭环（假设 → 指令 → 证据确认），不制定宏大计划；在目标达成、无可行方向或临近轮次上限且无新进展时，明确输出「建议收尾」。",
@@ -216,6 +226,8 @@ BUILTIN_AGENT_PROMPTS = {
 #   - 脚本引擎(P0-1): 独立图节点，自带 file_write/file_read/list/execution 工具集
 #   - 报告员: 读写报告文件
 BUILTIN_TOOLS = {
+    "main": ["http_request", "run_catalog_tool", "tool_schema", "read_artifact", "analyze_artifact"],
+    "shadow": [],
     "strategist": ["file_read_tool"],
     "deputy": [],
     "operator": [
@@ -541,6 +553,11 @@ class AgentManager:
         unknown = set(fields) - set(EDITABLE_FIELDS)
         if unknown:
             raise ValueError(f"不支持更新的字段: {sorted(unknown)}")
+        if k == "main" and fields.get("enabled") is False:
+            raise ValueError("MAIN 是连续引擎的必需角色；可在任务创建时选择兼容引擎")
+        if k in {"main", "shadow"} and "tools" in fields:
+            if _parse_tools_param(fields["tools"]) != _parse_tools_param(BUILTIN_TOOLS[k]):
+                raise ValueError("MAIN/SHADOW 的工具由运行时管理，请通过工具目录配置能力")
         with self._lock:
             conn = self._connect()
             try:

@@ -13,19 +13,22 @@ import platform
 import shutil
 import subprocess
 import time
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import database as db
 
 
-CAPABILITY_VERSION = 1
+CAPABILITY_VERSION = 2
 DEFAULT_ADAPTATION_BUDGET = {"calls": 4, "seconds": 120}
 
 
 def _fingerprint(entrypoint: str) -> str:
     p = Path(entrypoint)
     h = hashlib.sha256()
+    h.update(str(CAPABILITY_VERSION).encode())
+    h.update(str(p.resolve()).encode())
     try:
         st = p.stat()
         h.update(f"{st.st_size}:{st.st_mtime_ns}".encode())
@@ -35,6 +38,17 @@ def _fingerprint(entrypoint: str) -> str:
         h.update(str(p).encode())
     h.update(platform.system().encode())
     h.update(platform.machine().encode())
+    h.update(sys.version.encode())
+    for adapter in (p.with_suffix(".autopt.json"), Path(__file__).resolve().parent / "config" / "tool_adapters.json"):
+        if adapter.is_file():
+            h.update(adapter.read_bytes())
+    if p.suffix.lower() == ".py":
+        interpreter = Path(sys.executable)
+        h.update(str(interpreter).encode())
+        h.update(str(interpreter.stat().st_mtime_ns).encode())
+        requirements = Path(__file__).resolve().parent / "requirements.txt"
+        if requirements.exists():
+            h.update(requirements.read_bytes())
     return h.hexdigest()
 
 

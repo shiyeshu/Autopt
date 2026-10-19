@@ -38,6 +38,7 @@ class Config:
         self.TOOLS_ROOT_DIR = self._resolve_path_env("TOOLS_ROOT_DIR", "aptools")
         self.LOG_FILE_PATH = self._resolve_path_env("LOG_FILE_PATH", "mission.log")
         self.REPORT_FILE_PATH = self._resolve_path_env("REPORT_FILE_PATH", "final_report.md")
+        self.REPORTS_DIR = self._resolve_path_env("AUTOPT_REPORTS_DIR", "reports")
         self.UI_LOG_FILE_PATH = self._resolve_path_env("UI_LOG_FILE_PATH", "ui_mission.log")
 
         # 全局API配置
@@ -45,11 +46,8 @@ class Config:
         self.OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
 
         # 验证必要配置
-        if not self.OPENAI_API_KEY:
-            raise ValueError(
-                "OPENAI_API_KEY not found! 请先运行 python install.py 完成配置，"
-                "或配置后重启服务。"
-            )
+        # An unconfigured installation must still serve login/settings. Model
+        # credentials are validated when a mission actually calls the provider.
 
     def _resolve_path_env(self, key: str, default_rel: str) -> str:
         """将环境变量中的路径解析为绝对路径；空值/相对值均以 PROJECT_ROOT 为基准。"""
@@ -76,10 +74,28 @@ class Config:
         safe_target = _re.sub(r"[^A-Za-z0-9_.-]+", "_", str(target)).strip("_")
         safe_target = (safe_target or "target")[:60]
 
-        reports_dir = self.PROJECT_ROOT / "reports"
+        reports_dir = Path(self.REPORTS_DIR)
         md_path = reports_dir / f"autopt_{ts}_{safe_target}.md"
         html_path = reports_dir / f"autopt_{ts}_{safe_target}.html"
         return str(md_path), str(html_path)
+
+    def get_task_report_paths(self, target: str, task_id: int) -> tuple[str, str]:
+        """Reuse the task's report across resume; keep separate tasks distinct."""
+        import json
+        import database as db
+
+        task = db.get_task(task_id) or {}
+        try:
+            previous = json.loads(task.get("report_json") or "{}").get("md")
+            if previous:
+                path = Path(previous).resolve()
+                if path.parent == Path(self.REPORTS_DIR).resolve() and path.suffix == ".md":
+                    return str(path), str(path.with_suffix(".html"))
+        except (ValueError, TypeError, AttributeError):
+            pass
+        md_path, _ = self.get_timestamped_report_paths(target)
+        path = Path(md_path).with_stem(Path(md_path).stem + f"_task{task_id}")
+        return str(path), str(path.with_suffix(".html"))
 
     def get_agent_model(self, role: str) -> str:
         """获取指定角色的模型：优先角色专属配置，其次全局 OPENAI_MODEL，最后默认 gpt-4o。"""
@@ -91,11 +107,11 @@ class Config:
 
     def get_agent_api_key(self, role: str) -> str:
         """获取指定角色的API Key"""
-        return os.getenv(f"{role}_API_KEY", self.OPENAI_API_KEY)
+        return os.getenv(f"{role}_API_KEY") or self.OPENAI_API_KEY
 
     def get_agent_base_url(self, role: str) -> str:
         """获取指定角色的Base URL"""
-        return os.getenv(f"{role}_BASE_URL", self.OPENAI_BASE_URL)
+        return os.getenv(f"{role}_BASE_URL") or self.OPENAI_BASE_URL
 
 
 # 全局配置实例

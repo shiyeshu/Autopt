@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger("autopt.task.tools")
 # tools/system_tools.py (修复版 + 安全沙箱)
 import os
 from pathlib import Path
@@ -30,7 +32,7 @@ def file_read_tool(filename: str) -> str:
     """读取文本文件**完整**内容，支持UTF-8编码。仅允许项目目录内的文件。"""
     clean_path = filename.replace("\\", "/")
 
-    print(f"[SYSTEM TOOL] 📖 正在读取文件: {clean_path}")
+    logger.debug(f"[SYSTEM TOOL] 📖 正在读取文件: {clean_path}")
 
     # --- P0-3: 路径沙箱 + 敏感文件拦截 ---
     try:
@@ -80,13 +82,13 @@ def file_write_tool(filename: str, content: str, overwrite: bool = True) -> str:
 
     clean_path = str(resolved)
 
-    print(f"[SYSTEM TOOL] ✍️ 正在写入文件: {clean_path} (覆盖模式: {overwrite})")
+    logger.debug(f"[SYSTEM TOOL] ✍️ 正在写入文件: {clean_path} (覆盖模式: {overwrite})")
 
     try:
         # 2. 确保目录存在
         directory = os.path.dirname(clean_path)
         if directory and not os.path.exists(directory):
-            print(f"[SYSTEM TOOL] 📂 创建目录: {directory}")
+            logger.debug(f"[SYSTEM TOOL] 📂 创建目录: {directory}")
             os.makedirs(directory, exist_ok=True)
 
         # 3. 写入操作
@@ -114,7 +116,7 @@ def file_write_tool(filename: str, content: str, overwrite: bool = True) -> str:
 
     except Exception as e:
         error_msg = f"❌ 写入失败：{str(e)}"
-        print(f"[SYSTEM TOOL] {error_msg}")
+        logger.debug(f"[SYSTEM TOOL] {error_msg}")
         return error_msg
 
 

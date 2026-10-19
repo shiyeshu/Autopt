@@ -1,0 +1,17 @@
+{
+  "ffuf": {
+    "target_flag": "-u", "target_format": "url", "description": "限定单个 URL（含 FUZZ）的路径枚举，默认串行且限速；网络请求数由工具产生，单独显示为未计量网络动作。",
+    "fixed_args": ["-noninteractive", "-t", "1", "-rate", "2", "-maxtime", "30", "-timeout", "5", "-json"],
+    "parameters": {"wordlist": {"flag": "-w", "type": "input_path", "required": true}}
+  },
+  "dirsearch": {
+    "target_flag": "-u", "target_format": "url", "description": "单目标目录枚举，串行、限速、最多运行 30 秒。",
+    "fixed_args": ["--quiet", "--threads", "1", "--timeout", "5", "--max-time", "30", "--max-rate", "2"],
+    "parameters": {"wordlist": {"flag": "-w", "type": "input_path"}, "extensions": {"flag": "-e", "type": "string", "pattern": "[A-Za-z0-9,]{1,100}"}}
+  },
+  "sqlmap": {
+    "target_flag": "-u", "target_format": "url", "description": "对单个 URL 的参数进行有限 SQL 注入验证；禁止爬取、外带、命令执行和数据导出。",
+    "fixed_args": ["--batch", "--level", "1", "--risk", "1", "--threads", "1", "--timeout", "5", "--retries", "0", "--disable-coloring"],
+    "parameters": {"parameter": {"flag": "-p", "type": "string", "pattern": "[A-Za-z0-9_.-]{1,100}"}}
+  }
+}
